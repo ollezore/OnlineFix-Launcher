@@ -1,48 +1,48 @@
-# Политика безопасности (Security Policy)
+# Security Policy
 
-## Поддерживаемые версии
+## Supported Versions
 
-Исправления безопасности выпускаются только для актуальной ветки релизов. Перед отправкой отчёта убедитесь, что проблема воспроизводится на последней версии со страницы [релизов](https://github.com/ollezore/OnlineFix-Launcher/releases/latest).
+Security fixes are released only for the current release line. Before submitting a report, please make sure the issue still reproduces on the latest version from the [releases page](https://github.com/ollezore/OnlineFix-Launcher/releases/latest).
 
-| Версия | Поддерживается |
-| ------ | -------------- |
-| 0.3.x (последний релиз) | :white_check_mark: |
+| Version | Supported |
+| ------- | --------- |
+| 0.3.x (latest release) | :white_check_mark: |
 | < 0.3.0 | :x: |
 
-## Как сообщить об уязвимости
+## Reporting a Vulnerability
 
-**Пожалуйста, не публикуйте информацию об уязвимостях в открытых Issues или Pull Requests.**
+**Please do not report security vulnerabilities through public GitHub issues or pull requests.**
 
-Сообщите о проблеме приватно через **GitHub Security Advisories**:
-- откройте [Report a vulnerability](https://github.com/ollezore/OnlineFix-Launcher/security/advisories/new) (вкладка **Security → Advisories → Report a vulnerability**).
+Instead, report them privately using **GitHub Security Advisories**:
+- Open [Report a vulnerability](https://github.com/ollezore/OnlineFix-Launcher/security/advisories/new) (**Security → Advisories → Report a vulnerability**).
 
-Чтобы мы могли быстрее разобраться, укажите в отчёте:
-- версию **OnlineFix-Launcher** и операционную систему (дистрибутив Linux / версию Windows);
-- подробные шаги для воспроизведения проблемы;
-- описание возможного влияния (что может сделать злоумышленник);
-- при наличии — минимальный пример воспроизведения (PoC) или предложение по исправлению.
+To help us investigate quickly, please include:
+- Your **OnlineFix-Launcher** version and operating system (Linux distribution or Windows version);
+- Step-by-step instructions to reproduce the issue;
+- Potential impact (what an attacker could achieve);
+- A minimal proof of concept (PoC) or suggested fix, if available.
 
-### Что происходит дальше
+### What to Expect
 
-1. Мы подтвердим получение отчёта в течение **3–5 дней**.
-2. Оценим критичность проблемы и, если она подтвердится, подготовим исправление в приватной ветке.
-3. Выпустим новую версию лаунчера и после этого опубликуем информацию об исправлении (с указанием автора отчёта, если вы не против).
+1. We will acknowledge receipt of your report within **3–5 days**.
+2. We will assess the severity and, once confirmed, work on a fix in a private branch.
+3. After releasing the patched version, we will publish the advisory (crediting you if you wish).
 
-## Область действия (Scope)
+## Scope
 
-### Входит в область действия
-- Код лаунчера (Rust/Tauri-бэкенд в `src-tauri/`, интерфейс в `ui/`, скрипты сборки и упаковки).
-- Механизм автообновления и проверка подписей релизов.
-- Безопасная работа с файлами и архивами (защита от path traversal / перезаписи файлов вне целевой папки, инъекций аргументов при вызове `7z`, Proton и системных команд).
-- Обработка данных из внешних каталогов и встроенного веб-окна (XSS, несанкционированный вызов Tauri-команд, утечка локальных данных).
+### In Scope
+- Launcher source code (Rust/Tauri backend in `src-tauri/`, frontend in `ui/`, build and packaging scripts).
+- Auto-updater mechanism and release signature verification.
+- Safe handling of downloaded files and archives (path traversal / zip slip protection, command/argument injection when invoking `7z`, Proton, or system tools).
+- Handling of data from external catalogs and the embedded webview (XSS, unauthorized Tauri command invocation, local file disclosure).
 
-### Не входит в область действия
-- Содержимое сторонних торрентов, репаков, игр и онлайн-фиксов — лаунчер не хранит и не распространяет их.
-- Безопасность и доступность сторонних сайтов и каталогов (`freetp.org`, `online-fix.me`, `hydralinks.cloud` и др.).
-- Ложные срабатывания антивирусов на сторонние онлайн-фиксы (не на сами бинарники лаунчера).
-- Уязвимости в сторонних программах (Steam, Proton, Wine, 7-Zip), если они не вызваны тем, как лаунчер с ними взаимодействует.
+### Out of Scope
+- Contents of third-party torrents, repacks, games, or online fixes — the launcher does not host or distribute them.
+- Security or availability of third-party websites and catalogs (`freetp.org`, `online-fix.me`, `hydralinks.cloud`, etc.).
+- Antivirus false positives on third-party online fixes (rather than the launcher binaries themselves).
+- Vulnerabilities in third-party software (Steam, Proton, Wine, 7-Zip), unless caused by how the launcher interacts with them.
 
-## Рекомендации пользователям
+## User Recommendations
 
-- Скачивайте **OnlineFix-Launcher** только со страницы [официальных релизов GitHub](https://github.com/ollezore/OnlineFix-Launcher/releases).
-- Не отключайте проверку обновлений лаунчера, чтобы вовремя получать исправления.
+- Download **OnlineFix-Launcher** only from the [official GitHub Releases](https://github.com/ollezore/OnlineFix-Launcher/releases).
+- Keep the launcher updated to receive security fixes promptly.
