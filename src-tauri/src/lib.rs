@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 mod catalog;
+mod fresh;
 mod covers;
 mod files;
 mod library;
@@ -140,15 +141,25 @@ async fn start_torrent(app: AppHandle, game: Game) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let session = state.session().await?;
     std::fs::create_dir_all(game.download_dir()).map_err(err)?;
-    let magnet = catalog::normalize_magnet(&game.magnet);
     state
         .pending
         .lock()
         .insert(game.id.clone(), std::time::Instant::now());
     notify(&app);
+    let source = match fresh::getfile_page(&game.magnet) {
+        Some(page) => fresh_torrent(&app, &game, &page).await.map(AddTorrent::from_bytes),
+        None => Ok(AddTorrent::from_url(catalog::normalize_magnet(&game.magnet))),
+    };
+    let source = match source {
+        Ok(s) => s,
+        Err(e) => {
+            state.pending.lock().remove(&game.id);
+            return Err(e);
+        }
+    };
     let resp = session
         .add_torrent(
-            AddTorrent::from_url(magnet),
+            source,
             Some(AddTorrentOptions {
                 output_folder: Some(game.download_dir().to_string_lossy().to_string()),
                 overwrite: true,
@@ -167,6 +178,11 @@ async fn start_torrent(app: AppHandle, game: Game) -> CmdResult<()> {
             .delete(TorrentIdOrHash::Id(handle.id()), false)
             .await;
         return Ok(());
+    }
+    if game.magnet.starts_with(fresh::SCHEME) {
+        // Настоящий хеш становится известен только после скачивания .torrent.
+        let hash = handle.info_hash().as_string();
+        state.update(&game.id, |g| g.info_hash = hash);
     }
     state
         .torrents
@@ -364,6 +380,40 @@ async fn get_catalog(
     catalog::load(&cache, &source, refresh).await.map_err(err)
 }
 
+/// Новинки с самого FreeTP, которых ещё нет в базе.
+#[tauri::command]
+async fn fresh_catalog(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<CatalogEntry>> {
+    let cache = state.data_dir.join("cache");
+    let source = state.settings.lock().source.clone();
+    let base = catalog::load(&cache, &source, false).await.map_err(err)?;
+    let known = base
+        .entries
+        .iter()
+        .filter_map(|e| e.article_url.as_deref().and_then(fresh::article_id))
+        .collect::<std::collections::HashSet<_>>();
+    // Без ссылок на статьи (запасная база) сравнивать не с чем.
+    if known.is_empty() {
+        return Ok(vec![]);
+    }
+    fresh::load(&cache, &known, refresh).await.map_err(err)
+}
+
+/// .torrent новинки: берём сохранённый или скачиваем со страницы FreeTP.
+async fn fresh_torrent(app: &AppHandle, game: &Game, page: &str) -> CmdResult<Vec<u8>> {
+    let name = game.magnet.trim_start_matches(fresh::SCHEME);
+    let saved = game.dir.join(format!("freetp-{name}.torrent"));
+    if let Ok(b) = std::fs::read(&saved) {
+        return Ok(b);
+    }
+    let file = download_in_webview(app, page, &game.dir.join("torrent")).await?;
+    let bytes = std::fs::read(&file).map_err(err)?;
+    if bytes.first() != Some(&b'd') {
+        return Err("Сайт отдал не торрент-файл".into());
+    }
+    std::fs::rename(&file, &saved).map_err(err)?;
+    Ok(bytes)
+}
+
 /// База Online-Fix: оригинал (через WebView) → зеркала GitHub → кэш.
 async fn load_onlinefix(
     app: &AppHandle,
@@ -502,7 +552,7 @@ async fn add_game(
         .games
         .lock()
         .iter()
-        .any(|g| g.info_hash == game.info_hash)
+        .any(|g| g.info_hash == game.info_hash || g.magnet == game.magnet)
     {
         return Err("Эта раздача уже в библиотеке".into());
     }
@@ -1159,6 +1209,10 @@ fn find_executables_blocking(g: &Game) -> Vec<String> {
         }
     }
     out.extend(files::find_game_exes(&known, 7, None));
+    // Игра на месте — не обшариваем диски: это долго и приносит чужие программы.
+    if !out.is_empty() {
+        return out;
+    }
     if sys::IS_WINDOWS {
         // Установщик ставит игру куда выбрал пользователь — ищем exe,
         // появившиеся после запуска установщика, в типичных папках всех дисков.
@@ -1489,7 +1543,7 @@ async fn download_in_webview(app: &AppHandle, page: &str, dest_dir: &Path) -> Cm
             page,
             dest_dir,
             script: AUTOCLICK_JS,
-            title: "OnlineFix-Launcher — скачивание фикса (подождите ~30 с, кнопка нажмётся сама)",
+            title: "OnlineFix-Launcher — скачивание с FreeTP (подождите ~30 с, кнопка нажмётся сама)",
             visible: true,
             timeout_secs: 600,
         },
@@ -2105,6 +2159,21 @@ pub fn run() {
                     h.exit(0);
                 });
             }
+            // Самопроверка скачивания .torrent с FreeTP: LINFIX_SELFTEST=torrent:21097
+            if let Some(id) = std::env::var("LINFIX_SELFTEST").ok().and_then(|v| v.strip_prefix("torrent:").map(str::to_string)) {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let dir = std::env::temp_dir().join("ofl-selftest");
+                    match download_in_webview(&h, &format!("https://freetp.org/getfile-{id}"), &dir).await {
+                        Ok(p) => {
+                            let b = std::fs::read(&p).unwrap_or_default();
+                            println!("SELFTEST ok: {} ({} байт, torrent: {})", p.display(), b.len(), b.first() == Some(&b'd'));
+                        }
+                        Err(e) => println!("SELFTEST err: {e}"),
+                    }
+                    h.exit(0);
+                });
+            }
             // Докачиваем незавершённые загрузки (librqbit проверит уже скачанные куски).
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2121,6 +2190,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_catalog,
+            fresh_catalog,
             popular,
             check_updates,
             start_game_update,

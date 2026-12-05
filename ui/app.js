@@ -307,11 +307,33 @@ function groupCatalog(entries) {
 
 async function fetchCatalog(cat, refresh) {
   const resp = await invoke("get_catalog", { refresh, catalog: cat });
-  state.catalogs[cat] = groupCatalog(resp.entries);
-  state.catMeta[cat] = { origin: resp.origin, newest: resp.newest };
+  setCatalog(cat, resp.entries, { origin: resp.origin, newest: resp.newest });
+  // Новинки с сайта догружаются в фоне: первый раз это около минуты.
+  if (cat === "freetp") addFresh(resp, refresh);
+  return state.catalogs[cat];
+}
+
+function setCatalog(cat, entries, meta) {
+  state.catalogs[cat] = groupCatalog(entries);
+  state.catMeta[cat] = meta;
   const badge = $(`#tab-count-${cat}`);
   if (badge) badge.textContent = state.catalogs[cat].length;
-  return state.catalogs[cat];
+}
+
+async function addFresh(resp, refresh) {
+  try {
+    const extra = await invoke("fresh_catalog", { refresh });
+    if (!extra?.length) return;
+    const newest = extra.reduce((m, e) => (e.uploadDate > m ? e.uploadDate : m), resp.newest);
+    setCatalog("freetp", [...resp.entries, ...extra], { origin: `${resp.origin} + freetp.org`, newest });
+    if (state.cat !== "freetp") return;
+    state.catalog = state.catalogs.freetp;
+    renderTabs();
+    rankCatalog();
+    applyFilter();
+  } catch (e) {
+    snack(t("Не удалось загрузить новинки с FreeTP: {0}", [e]));
+  }
 }
 
 async function loadCatalog(refresh = false) {
@@ -790,13 +812,14 @@ async function installGame(g) {
 }
 
 async function pickExe(g) {
+  snack("Ищу exe игры…");
   const list = await invoke("find_executables", { id: g.id });
   openDialog(`
     <span class="dlg-icon">${icon("exe")}</span>
     <h2 class="headline-s" style="text-align:center">Какой файл запускает игру?</h2>
     <div class="body-m muted">Найденные exe — самые вероятные сверху. Обычно это exe с названием игры (у UE-игр — *-Win64-Shipping.exe).</div>
     ${list.length ? `<div class="radio-list">${list.map((p, i) => {
-      const name = p.split("/").pop();
+      const name = p.split(/[\\/]/).pop();
       return `<label class="radio-item sl"><input type="radio" name="exe" value="${i}" ${i === 0 ? "checked" : ""}/>
         <div class="grow"><div class="body-l">${esc(name)}</div><div class="body-s muted">${esc(p)}</div></div></label>`;
     }).join("")}</div>` : `<div class="body-m">Exe не найдены автоматически — укажите вручную.</div>`}
@@ -818,8 +841,10 @@ async function pickExe(g) {
     };
     $("#exe-manual", dlg).onclick = async () => {
       if (!T) return;
-      const path = await T.dialog.open({ multiple: false, directory: false, defaultPath: g.dir, filters: [{ name: "Windows exe", extensions: ["exe", "EXE"] }] });
-      if (path) done(path);
+      try {
+        const path = await T.dialog.open({ multiple: false, directory: false, defaultPath: g.installDir || g.dir, filters: [{ name: "Windows exe", extensions: ["exe", "EXE"] }] });
+        if (path) done(path);
+      } catch (e) { fail(e); }
     };
   });
 }
