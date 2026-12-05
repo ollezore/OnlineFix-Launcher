@@ -343,6 +343,7 @@
  "{0} версии": "Wersje: {0}",
  "Пауза": "Pauza",
  "Продолжить": "Wznów",
+ "Повторить": "Ponów",
  "Ищу пиров и получаю данные раздачи…": "Szukam peerów i pobieram dane torrenta…",
  "Exe не найдены автоматически — укажите вручную.": "Nie znaleziono plików exe automatycznie — wskaż ręcznie.",
  "Ещё есть дополнения, которые ставятся вручную со страницы игры: {0}.": "Są też dodatki instalowane ręcznie ze strony gry: {0}.",

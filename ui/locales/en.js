@@ -343,6 +343,7 @@
  "{0} версии": "{0} versions",
  "Пауза": "Pause",
  "Продолжить": "Resume",
+ "Повторить": "Retry",
  "Ищу пиров и получаю данные раздачи…": "Looking for peers and fetching torrent metadata…",
  "Exe не найдены автоматически — укажите вручную.": "No exe files found automatically — choose one manually.",
  "Ещё есть дополнения, которые ставятся вручную со страницы игры: {0}.": "There are also add-ons you install manually from the game page: {0}.",

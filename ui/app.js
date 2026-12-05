@@ -1005,9 +1005,12 @@ function renderDownloads() {
     const d = state.downloads[g.id];
     const pct = d && d.totalBytes ? (d.progressBytes / d.totalBytes) * 100 : 0;
     const paused = d?.state === "paused";
-    const init = !d || d.state === "initializing" || d.state === "metadata" || !d.totalBytes;
+    // Торрент так и не запустился: показываем причину, а не бесконечный запуск.
+    const failed = !d && !!g.lastError;
+    const init = !failed && (!d || d.state === "initializing" || d.state === "metadata" || !d.totalBytes);
     const slow = d?.state === "metadata" && d.waitingSecs >= 60;
-    const line = !d ? "Запуск торрент-клиента…"
+    const line = failed ? `<span style="color:var(--md-error)">${esc(g.lastError)}</span>`
+      : !d ? "Запуск торрент-клиента…"
       : d.state === "metadata" ? `Ищу пиров и получаю данные раздачи… ${fmtTime(d.waitingSecs)}${slow
           ? ` · <span style="color:var(--md-tertiary)">похоже, у раздачи нет сидов. Подождите или выберите другую версию в каталоге</span>` : ""}`
       : init ? "Проверяю файлы…"
@@ -1019,8 +1022,8 @@ function renderDownloads() {
         <div class="progress ${init ? "indet" : paused ? "paused" : ""}"><i style="width:${pct}%"></i></div>
         <div class="body-s muted">${line}${d?.error ? ` · <span style="color:var(--md-error)">${esc(d.error)}</span>` : ""}</div>
       </div>
-      <span class="label-l">${init ? "" : pct.toFixed(1) + "%"}</span>
-      <button class="icon-btn sl" data-dl="${paused ? "resume" : "pause"}" title="${paused ? "Продолжить" : "Пауза"}">${icon(paused ? "play" : "pause")}</button>
+      <span class="label-l">${init || failed ? "" : pct.toFixed(1) + "%"}</span>
+      <button class="icon-btn sl" data-dl="${paused || failed ? "resume" : "pause"}" title="${failed ? "Повторить" : paused ? "Продолжить" : "Пауза"}">${icon(paused || failed ? "play" : "pause")}</button>
       <button class="icon-btn sl" data-dl="remove" title="Отменить">${icon("close")}</button>
     </div>`;
   }).join("")}</div>`;

@@ -139,6 +139,7 @@ fn toast(app: &AppHandle, msg: impl Into<String>) {
 
 async fn start_torrent(app: AppHandle, game: Game) -> CmdResult<()> {
     let state = app.state::<AppState>();
+    state.update(&game.id, |g| g.last_error = None);
     let session = state.session().await?;
     std::fs::create_dir_all(game.download_dir()).map_err(err)?;
     state
@@ -353,14 +354,24 @@ async fn pause_download(state: State<'_, AppState>, id: String) -> CmdResult<()>
 }
 
 #[tauri::command]
-async fn resume_download(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    let h = state
-        .torrents
-        .lock()
-        .get(&id)
-        .cloned()
-        .ok_or("Загрузка не найдена")?;
-    state.session().await?.unpause(&h).await.map_err(err)
+async fn resume_download(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let h = state.torrents.lock().get(&id).cloned();
+    if let Some(h) = h {
+        return state.session().await?.unpause(&h).await.map_err(err);
+    }
+    // Торрента нет: прошлый запуск не удался — пробуем заново.
+    let game = state.game(&id)?;
+    if game.status != Status::Downloading || state.pending.lock().contains_key(&id) {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = start_torrent(app.clone(), game.clone()).await {
+            app.state::<AppState>()
+                .update(&game.id, |g| g.last_error = Some(e));
+        }
+        notify(&app);
+    });
+    Ok(())
 }
 
 // ───────────────────────── Каталог ─────────────────────────
@@ -410,7 +421,10 @@ async fn fresh_torrent(app: &AppHandle, game: &Game, page: &str) -> CmdResult<Ve
     if bytes.first() != Some(&b'd') {
         return Err("Сайт отдал не торрент-файл".into());
     }
-    std::fs::rename(&file, &saved).map_err(err)?;
+    // Не rename: на Linux WebKit может положить файл на другой раздел, чем папка
+    // игры (os error 18). Содержимое уже прочитано — просто записываем копию.
+    std::fs::write(&saved, &bytes).map_err(err)?;
+    let _ = std::fs::remove_file(&file);
     Ok(bytes)
 }
 

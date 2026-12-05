@@ -363,6 +363,7 @@ T = [
 ("{0} версии", "{0} versions", "{0} версії", "{0} Versionen", "Wersje: {0}", "{0} versiones"),
 ("Пауза", "Pause", "Пауза", "Pause", "Pauza", "Pausa"),
 ("Продолжить", "Resume", "Продовжити", "Fortsetzen", "Wznów", "Reanudar"),
+("Повторить", "Retry", "Повторити", "Wiederholen", "Ponów", "Reintentar"),
 ("Ищу пиров и получаю данные раздачи…", "Looking for peers and fetching torrent metadata…", "Шукаю пірів і отримую дані роздачі…", "Suche Peers und lade Torrent-Metadaten…", "Szukam peerów i pobieram dane torrenta…", "Buscando pares y obteniendo los datos del torrent…"),
 ("Exe не найдены автоматически — укажите вручную.", "No exe files found automatically — choose one manually.", "Exe не знайдено автоматично — вкажіть вручну.", "Keine exe automatisch gefunden — wähle sie manuell.", "Nie znaleziono plików exe automatycznie — wskaż ręcznie.", "No se encontraron exe automáticamente: elige uno manualmente."),
 ("Ещё есть дополнения, которые ставятся вручную со страницы игры: {0}.", "There are also add-ons you install manually from the game page: {0}.", "Є ще доповнення, які встановлюються вручну зі сторінки гри: {0}.", "Es gibt außerdem Add-ons, die man manuell von der Spielseite installiert: {0}.", "Są też dodatki instalowane ręcznie ze strony gry: {0}.", "También hay complementos que se instalan manualmente desde la página del juego: {0}."),
