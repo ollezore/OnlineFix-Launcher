@@ -404,5 +404,10 @@
  "GitHub временно ограничил запросы — попробуйте через несколько минут": "GitHub is temporarily rate-limiting requests — try again in a few minutes",
  "Обновляю {0} до {1}…": "Updating {0} to {1}…",
  "{0} обновлён: {1}": "{0} updated: {1}",
- "Не удалось обновить {0}: {1}": "Couldn't update {0}: {1}"
+ "Не удалось обновить {0}: {1}": "Couldn't update {0}: {1}",
+ "Автообновление игр": "Auto-update games",
+ "Проверять обновления при запуске лаунчера и каждые 5 минут и автоматически скачивать их": "Check for updates on launcher startup and every 5 minutes and download them automatically",
+ "Обновлений не найдено": "No updates found",
+ "Найдено обновлений: {0}": "Updates found: {0}",
+ "Автообновление: «{0}»": "Auto-updating: “{0}”"
 };

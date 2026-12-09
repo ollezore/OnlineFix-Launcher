@@ -404,5 +404,10 @@
  "GitHub временно ограничил запросы — попробуйте через несколько минут": "GitHub limita temporalmente las solicitudes: inténtalo en unos minutos",
  "Обновляю {0} до {1}…": "Actualizando {0} a {1}…",
  "{0} обновлён: {1}": "{0} actualizado: {1}",
- "Не удалось обновить {0}: {1}": "No se pudo actualizar {0}: {1}"
+ "Не удалось обновить {0}: {1}": "No se pudo actualizar {0}: {1}",
+ "Автообновление игр": "Actualización automática de juegos",
+ "Проверять обновления при запуске лаунчера и каждые 5 минут и автоматически скачивать их": "Buscar actualizaciones al iniciar el lanzador y cada 5 minutos y descargarlas automáticamente",
+ "Обновлений не найдено": "No se encontraron actualizaciones",
+ "Найдено обновлений: {0}": "Actualizaciones encontradas: {0}",
+ "Автообновление: «{0}»": "Actualización automática: «{0}»"
 };

@@ -69,7 +69,11 @@
 
     <!-- Библиотека -->
     <section class="view" id="view-library">
-      <div class="topbar"><h1 class="headline-s">Библиотека</h1></div>
+      <div class="topbar">
+        <h1 class="headline-s">Библиотека</h1>
+        <div class="grow"></div>
+        <button class="btn tonal has-icon" id="lib-check-updates"><span data-icon="refresh"></span>Проверить обновления</button>
+      </div>
       <div class="content">
         <div class="banner hidden" id="steam-banner">
           <span data-icon="warning"></span>
@@ -125,6 +129,10 @@
               <div class="row">
                 <div class="grow"><div class="body-l">Ограничение скорости</div><div class="body-m muted">МБ/с, 0 — без лимита. Применится после перезапуска</div></div>
                 <div class="field" style="width:120px"><input id="set-limit" type="number" min="0" /></div>
+              </div>
+              <div class="row">
+                <div class="grow"><div class="body-l">Автообновление игр</div><div class="body-m muted">Проверять обновления при запуске лаунчера и каждые 5 минут и автоматически скачивать их</div></div>
+                <label class="switch"><input type="checkbox" id="set-auto-update" /><span></span></label>
               </div>
             </div>
           </div>

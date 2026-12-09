@@ -668,21 +668,22 @@ struct UpdateInfo {
 /// Сравнивает библиотеку с базами. Заодно подтягивает свежий список фиксов
 /// к играм и дату раздачи к старым записям.
 #[tauri::command]
-async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<UpdateInfo>> {
+async fn check_updates(app: AppHandle, state: State<'_, AppState>, refresh: Option<bool>) -> CmdResult<Vec<UpdateInfo>> {
     let games = state.games.lock().clone();
     if games.is_empty() {
         return Ok(vec![]);
     }
+    let refresh = refresh.unwrap_or(false);
     let cache = state.data_dir.join("cache");
     let source = state.settings.lock().source.clone();
     let mut entries: Vec<CatalogEntry> = vec![];
     if games.iter().any(|g| g.source != "onlinefix") {
-        if let Ok(r) = catalog::load(&cache, &source, false).await {
+        if let Ok(r) = catalog::load(&cache, &source, refresh).await {
             entries.extend(r.entries);
         }
     }
     if games.iter().any(|g| g.source == "onlinefix") {
-        if let Ok(r) = load_onlinefix(&app, &cache, false).await {
+        if let Ok(r) = load_onlinefix(&app, &cache, refresh).await {
             entries.extend(r.entries);
         }
     }
