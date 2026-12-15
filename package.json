@@ -1,11 +1,12 @@
 {
   "name": "onlinefix-launcher",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "private": true,
   "license": "GPL-3.0-or-later",
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "build:pacman": "bash packaging/arch/build-pacman.sh",
     "tauri": "tauri"
   },
   "devDependencies": {

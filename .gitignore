@@ -5,6 +5,10 @@ src-tauri/gen/
 # сборки и архивы
 dist/
 *.zip
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+packaging/arch/*.pacman
 # ключи подписи обновлений — никогда не коммитить
 *.key
 *.key.pub

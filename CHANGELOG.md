@@ -1,5 +1,9 @@
 # Изменения
 
+## 0.3.8
+
+- Arch Linux / Manjaro / CachyOS / EndeavourOS: сборка и публикация пакета `.pacman` в GitHub Releases, тестовых сборках и локально (`npm run build:pacman`).
+
 ## 0.3.7
 
 - Linux: исправлена ошибка «Неверная ссылка между устройствами (os error 18)» после скачивания `.torrent` с FreeTP.
