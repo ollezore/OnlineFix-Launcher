@@ -2,7 +2,7 @@
 # Сборка пакета .pacman: npm run build:pacman  (или bash packaging/arch/build-pacman.sh)
 # Сборка напрямую через makepkg: cd packaging/arch && makepkg -f
 pkgname=onlinefix-launcher
-pkgver=0.3.8
+pkgver=0.3.9
 pkgrel=1
 pkgdesc='Лаунчер FreeTP / Online-Fix для Linux: Proton, префиксы, Spacewar 480'
 arch=('x86_64')
