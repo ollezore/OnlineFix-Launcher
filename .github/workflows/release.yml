@@ -1,4 +1,4 @@
-# Сборка релиза: тег vX.Y.Z → AppImage/.deb/.rpm (Linux) и установщик .exe (Windows)
+# Сборка релиза: тег vX.Y.Z → AppImage/.deb/.rpm/.pacman (Linux) и установщик .exe (Windows)
 # в черновике GitHub Release + latest.json для автообновления лаунчера.
 name: Release
 
@@ -52,7 +52,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: OnlineFix-Launcher v__VERSION__
           releaseBody: |
-            **Linux:** скачайте `.AppImage`, сделайте исполняемым (`chmod +x OnlineFix-Launcher_*.AppImage`) и запустите. Или `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora).
+            **Linux:** скачайте `.AppImage`, сделайте исполняемым (`chmod +x OnlineFix-Launcher_*.AppImage`) и запустите. Или пакет для своего дистрибутива: `.deb` (Ubuntu/Debian/Mint), `.rpm` (Fedora), `.pacman` (Arch/Manjaro/CachyOS: `sudo pacman -U ./OnlineFix-Launcher_*.pacman`).
             **Windows:** установщик `OnlineFix-Launcher_*_x64-setup.exe`.
 
             Что нового — в [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md).
@@ -60,26 +60,47 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
 
-  # Пакет для Arch/CachyOS/Manjaro (.pkg.tar.zst): собирается в контейнере Arch.
+  # Пакет для Arch/CachyOS/Manjaro (.pacman): собирается в контейнере Arch.
   arch:
     runs-on: ubuntu-latest
     container: archlinux:latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Зависимости
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm cmake clang patchelf             webkit2gtk-4.1 gtk3 libayatana-appindicator xdotool p7zip librsvg openssl
+          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm cmake clang patchelf \
+            webkit2gtk-4.1 gtk3 libayatana-appindicator 7zip xdg-utils librsvg openssl
       - uses: actions/checkout@v4
-      - name: makepkg
+      - name: Версия
+        id: meta
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Сборка .pacman
         run: |
           useradd -m builder
           cp -r "$GITHUB_WORKSPACE" /home/builder/src
-          chown -R builder /home/builder/src
-          su builder -c "cd /home/builder/src/packaging/arch && makepkg -f --noconfirm --nodeps"
-          mkdir -p /out && cp /home/builder/src/packaging/arch/*.pkg.tar.zst /out/
+          mkdir -p /out
+          chown -R builder /home/builder/src /out
+          su builder -c "OUT_DIR=/out bash /home/builder/src/packaging/arch/build-pacman.sh --nodeps"
       - uses: actions/upload-artifact@v4
         with:
           name: pacman
-          path: /out/*.pkg.tar.zst
+          path: /out/*.pacman
+
+  # Прикрепляем .pacman к черновику GitHub Release, созданному задачей build.
+  publish-pacman:
+    needs: [build, arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pacman
+          path: dist
+      - name: Прикрепить .pacman к релизу
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "v${{ needs.arch.outputs.version }}" dist/*.pacman --clobber
 
   # Flatpak из .deb, который собирает основная задача.
   flatpak:

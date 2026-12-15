@@ -32,6 +32,7 @@ chmod +x OnlineFix-Launcher_*.AppImage
 
 - Ubuntu, Debian, Mint: `sudo apt install ./OnlineFix-Launcher_*.deb`
 - Fedora: `sudo dnf install ./OnlineFix-Launcher-*.rpm`
+- Arch Linux, Manjaro, CachyOS, EndeavourOS: `sudo pacman -U ./OnlineFix-Launcher_*.pacman`
 
 ### Windows
 
@@ -105,8 +106,9 @@ bash build-linux.sh        # → dist/onlinefix-launcher + ярлык в мен�
 
 ```bash
 npm install
-npm run dev      # режим разработки
-npm run build    # .AppImage / .deb / .rpm / .exe → src-tauri/target/release/bundle/
+npm run dev          # режим разработки
+npm run build        # .AppImage / .deb / .rpm / .exe → src-tauri/target/release/bundle/
+npm run build:pacman # .pacman (на Arch/Manjaro/CachyOS) → dist/OnlineFix-Launcher_*_x86_64.pacman
 ```
 
 Интерфейс можно открыть без сборки: `ui/index.html` в браузере запустится с демо-данными.
@@ -134,7 +136,7 @@ Tauri 2: интерфейс на HTML/CSS/JS без сборщика (`ui/`), л
 
 ### Выпуск версии
 
-1. Поднять версию в `src-tauri/tauri.conf.json`, `package.json`, `src-tauri/Cargo.toml` и дописать `CHANGELOG.md`.
+1. Поднять версию в `src-tauri/tauri.conf.json`, `package.json`, `src-tauri/Cargo.toml`, `packaging/arch/PKGBUILD` и дописать `CHANGELOG.md`.
 2. `git tag vX.Y.Z && git push --tags`
 3. GitHub Actions соберёт файлы и создаст черновик релиза: проверить и нажать «Publish».
 

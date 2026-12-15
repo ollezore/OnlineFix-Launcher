@@ -1,4 +1,4 @@
-# Тестовая сборка: push в ветку test → AppImage в артефактах запуска (без релиза и подписи).
+# Тестовая сборка: push в ветку test → AppImage и .pacman в артефактах запуска (без релиза и подписи).
 name: Test build
 
 on:
@@ -38,4 +38,26 @@ jobs:
         with:
           name: OnlineFix-Launcher-AppImage
           path: src-tauri/target/release/bundle/appimage/*.AppImage
+          retention-days: 30
+
+  pacman:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Зависимости
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust nodejs npm cmake clang patchelf \
+            webkit2gtk-4.1 gtk3 libayatana-appindicator 7zip xdg-utils librsvg openssl
+      - uses: actions/checkout@v4
+      - name: Сборка .pacman
+        run: |
+          useradd -m builder
+          cp -r "$GITHUB_WORKSPACE" /home/builder/src
+          mkdir -p /out
+          chown -R builder /home/builder/src /out
+          su builder -c "OUT_DIR=/out bash /home/builder/src/packaging/arch/build-pacman.sh --nodeps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnlineFix-Launcher-Pacman
+          path: /out/*.pacman
           retention-days: 30
