@@ -695,20 +695,68 @@ async function showAppUpdate() {
 
 // ───────────── Обновления ─────────────
 
-async function checkUpdates() {
+const AUTO_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
+let autoUpdateTimer = null;
+let updatesChecking = false;
+
+function syncAutoUpdateSchedule() {
+  if (autoUpdateTimer) {
+    clearInterval(autoUpdateTimer);
+    autoUpdateTimer = null;
+  }
+  if (state.settings?.autoUpdate) {
+    autoUpdateTimer = setInterval(() => checkUpdates({ refresh: true, autoApply: true }), AUTO_UPDATE_INTERVAL_MS);
+  }
+}
+
+async function checkUpdates({ manual = false, refresh = false, autoApply = false } = {}) {
+  if (updatesChecking) return;
+  updatesChecking = true;
+  const btn = $("#lib-check-updates");
+  if (manual && btn) btn.disabled = true;
+  let failed = null;
   try {
-    const list = await invoke("check_updates");
+    const list = await invoke("check_updates", { refresh });
     state.updates = new Map(list.map((u) => [u.id, u]));
   } catch (e) {
+    failed = e;
     console.warn("check_updates:", e);
   }
+  // Свежий список фиксов мог подтянуться в библиотеку.
+  try { state.library = await invoke("library"); } catch {}
+
+  let autoStarted = 0;
+  if (!failed && autoApply && state.settings?.autoUpdate) {
+    for (const [id, u] of [...state.updates.entries()]) {
+      if (u.kind !== "game" || !u.entry) continue;
+      const g = state.library.find((x) => x.id === id);
+      if (!g || state.running.has(g.id) || g.status === "downloading" || g.updateFrom) continue;
+      try {
+        await invoke("start_game_update", { id: g.id, entry: u.entry });
+        state.updates.delete(g.id);
+        autoStarted++;
+        snack(t("Автообновление: «{0}»", [g.title]), "Загрузки", () => go("downloads"));
+      } catch (e) {
+        console.warn("auto_update:", g.id, e);
+      }
+    }
+    if (autoStarted) {
+      try { state.library = await invoke("library"); } catch {}
+    }
+  }
+
   const n = state.updates.size;
   $("#lib-badge").textContent = n;
   $("#lib-badge").classList.toggle("hidden", !n);
   if (state.view === "library") renderLibrary();
-  // Свежий список фиксов мог подтянуться в библиотеку.
-  try { state.library = await invoke("library"); } catch {}
-  if (state.view === "library") renderLibrary();
+
+  if (manual) {
+    if (failed) snack(`Не удалось проверить обновления: ${failed}`);
+    else if (n > 0 && !autoStarted) snack(t("Найдено обновлений: {0}", [n]));
+    else if (n === 0 && !autoStarted) snack("Обновлений не найдено");
+  }
+  if (btn) btn.disabled = false;
+  updatesChecking = false;
 }
 
 async function updateGame(g) {
@@ -754,6 +802,7 @@ async function onLibraryAction(id, act, anchor) {
 }
 
 function gameMenu(g) {
+  const linux = state.system?.platform !== "windows";
   const items = [
     { icon: "tune", label: "Параметры запуска", run: () => gameSettings(g) },
     { icon: "exe", label: "Сменить exe", run: () => pickExe(g) },
@@ -763,8 +812,9 @@ function gameMenu(g) {
   if (g.addons?.length && g.exe)
     items.push({ icon: "wrench", label: g.addonsApplied ? "Сменить или переустановить фикс…" : "Установить фикс…", run: () => applyFix(g) });
   items.push("-",
-    { icon: "folder", label: "Папка игры", run: () => invoke("open_dir", { id: g.id, which: g.exe ? "exe" : "root" }).catch(fail) },
-    { icon: "folder", label: "Префикс (drive_c)", run: () => invoke("open_dir", { id: g.id, which: "prefix" }).catch(fail) });
+    { icon: "folder", label: "Папка игры", run: () => invoke("open_dir", { id: g.id, which: g.exe ? "exe" : "root" }).catch(fail) });
+  if (linux)
+    items.push({ icon: "folder", label: "Префикс (drive_c)", run: () => invoke("open_dir", { id: g.id, which: "prefix" }).catch(fail) });
   items.push({ icon: "open", label: g.articleUrl ? "Страница на FreeTP" : "Найти на FreeTP", run: () => invoke("open_url", { url: freetpUrl(g) }).catch(fail) });
   items.push("-", { icon: "delete", label: "Удалить", danger: true, run: () => removeGame(g) });
   return items;
@@ -943,7 +993,7 @@ async function gameSettings(g) {
         <span class="hint">Пусто — стандартный набор для Online-Fix</span></div>
       <dl class="kv body-s">
         <dt>exe</dt><dd style="word-break:break-all">${esc(g.exe || "—")}</dd>
-        <dt>Префикс</dt><dd style="word-break:break-all">${esc(g.prefixDir || `${g.dir}/prefix`)}</dd>
+        ${state.system?.platform === "windows" ? "" : `<dt>Префикс</dt><dd style="word-break:break-all">${esc(g.prefixDir || `${g.dir}/prefix`)}</dd>`}
       </dl>
     </div>
     <div class="dlg-actions"><button class="btn text" data-close>Отмена</button><button class="btn filled" id="gs-save">Сохранить</button></div>`, (dlg) => {
@@ -1038,6 +1088,7 @@ async function renderSettings() {
     $("#set-games-dir").value = settings.gamesDir;
     $("#set-prefixes-dir").value = settings.prefixesDir || "";
     $("#set-limit").value = settings.downloadLimitMbps || 0;
+    $("#set-auto-update").checked = !!settings.autoUpdate;
     const win = sys.platform === "windows";
     $("#proton-section").classList.toggle("hidden", win);
     $("#prefixes-row").classList.toggle("hidden", win);
@@ -1293,6 +1344,7 @@ function bind() {
     const item = e.target.closest(".lib-item");
     if (b && item) { e.preventDefault(); e.stopPropagation(); onLibraryAction(item.dataset.id, b.dataset.act, b); }
   };
+  $("#lib-check-updates").onclick = () => checkUpdates({ manual: true, refresh: true, autoApply: !!state.settings?.autoUpdate });
   $("#banner-start-steam").onclick = () => invoke("start_steam").then(() => {
     snack("Steam запускается…");
     setTimeout(async () => { state.system = await invoke("system_status"); renderLibrary(); }, 8000);
@@ -1327,6 +1379,7 @@ function bind() {
     if (dir) { $("#set-prefixes-dir").value = dir; saveSettings({ prefixesDir: dir }); }
   };
   $("#set-limit").onchange = (e) => saveSettings({ downloadLimitMbps: Math.max(0, parseInt(e.target.value) || 0) });
+  $("#set-auto-update").onchange = async (e) => { await saveSettings({ autoUpdate: e.target.checked }); syncAutoUpdateSchedule(); };
   $("#set-umu").onchange = (e) => saveSettings({ useUmu: e.target.checked });
   $("#set-overlay").onchange = (e) => saveSettings({ steamOverlay: e.target.checked });
   $("#open-pm").onclick = () => protonManager();
@@ -1360,9 +1413,9 @@ async function init() {
   if (Wizard.shouldShow()) Wizard.open();
   invoke("app_version").then((v) => ($("#app-version").textContent = v)).catch(() => {});
   setTimeout(() => checkAppUpdate(false), 8000);
-  // Обновления: через пару секунд после старта и затем каждые 6 часов.
-  setTimeout(checkUpdates, 3000);
-  setInterval(checkUpdates, 6 * 3600 * 1000);
+  // Автообновление: при старте лаунчера и каждые 5 минут (если включено в настройках).
+  syncAutoUpdateSchedule();
+  if (state.settings?.autoUpdate) setTimeout(() => checkUpdates({ refresh: true, autoApply: true }), 3000);
   pollDownloads();
   setInterval(pollDownloads, 1000);
   if (location.hash.length > 1) go(location.hash.slice(1));
@@ -1390,7 +1443,7 @@ async function mockInvoke(cmd, args) {
     case "library": return lib;
     case "running_games": return [];
     case "downloads": return [{ id: "7dtd", state: "live", progressBytes: 6.2e9, totalBytes: 17.6e9, speedBps: 12.4e6, etaSecs: 920 }];
-    case "get_settings": return { gamesDir: "~/Games/OnlineFix-Launcher", source: "arachnel", proton: null, useUmu: false, downloadLimitMbps: 0, protonLog: false, prefixesDir: null };
+    case "get_settings": return { gamesDir: "~/Games/OnlineFix-Launcher", source: "arachnel", proton: null, useUmu: false, downloadLimitMbps: 0, protonLog: false, prefixesDir: null, autoUpdate: false };
     case "proton_releases": return { kind: args?.kind, title: "GE-Proton", latestName: "GE-Proton Latest", latestInstalled: "GE-Proton11-12", latestPath: "~/.steam/root/compatibilitytools.d/GE-Proton Latest",
       releases: [["GE-Proton11-12", "2026-11-10", 0], ["GE-Proton11-11", "2026-10-28", 1], ["GE-Proton11-10", "2026-10-12", 0], ["GE-Proton10-25", "2026-09-30", 1], ["GE-Proton10-24", "2026-09-14", 0]]
         .map(([tag, d, inst]) => ({ tag, published: d, size: 512e6, installed: inst ? `~/.steam/root/compatibilitytools.d/${tag}` : null })) };

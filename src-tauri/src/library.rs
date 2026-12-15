@@ -186,6 +186,9 @@ pub struct Settings {
     /// Запускать игры через Wayland-драйвер Wine (PROTON_ENABLE_WAYLAND=1).
     #[serde(default)]
     pub wayland: bool,
+    /// Автоматически проверять обновления игр при старте и каждые 5 минут и скачивать их.
+    #[serde(default)]
+    pub auto_update: bool,
     /// Версия формата настроек — для однократных миграций.
     #[serde(default)]
     pub rev: u32,
@@ -219,6 +222,7 @@ impl Default for Settings {
             proton_log: false,
             prefixes_dir: None,
             wayland: false,
+            auto_update: false,
             rev: SETTINGS_REV,
         }
     }
