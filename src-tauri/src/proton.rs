@@ -916,7 +916,7 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     if let Some(root) = steam_root() {
         // Оверлей Steam (Shift+Tab): Steam сам подгружает его в игры через LD_PRELOAD
         // (OpenGL) и Vulkan-слой (DXVK/VKD3D). При запуске мимо Steam делаем то же самое.
-        if spec.steam_overlay && spec.online_fix {
+        if spec.steam_overlay {
             let libs: Vec<String> = ["ubuntu12_32", "ubuntu12_64"]
                 .iter()
                 .map(|d| root.join(d).join("gameoverlayrenderer.so"))
@@ -924,7 +924,13 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             if !libs.is_empty() {
-                let mut pre = std::env::var("LD_PRELOAD").unwrap_or_default();
+                // sys::command удаляет пути AppImage из окружения дочернего
+                // процесса. Не возвращаем сюда исходный LD_PRELOAD: библиотеки
+                // из размонтированного AppImage ломают запуск Proton.
+                let mut pre = match cmd.get_envs().find(|(key, _)| *key == "LD_PRELOAD") {
+                    Some((_, value)) => value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default(),
+                    None => std::env::var("LD_PRELOAD").unwrap_or_default(),
+                };
                 for l in libs {
                     if !pre.is_empty() {
                         pre.push(':');

@@ -193,10 +193,13 @@ async fn start_torrent(app: AppHandle, game: Game) -> CmdResult<()> {
         )
         .await;
     state.pending.lock().remove(&game.id);
-    let handle = resp
-        .map_err(err)?
-        .into_handle()
-        .ok_or("Торрент не добавлен")?;
+    let handle = match resp.map_err(err)? {
+        librqbit::AddTorrentResponse::Added(_, handle) => handle,
+        librqbit::AddTorrentResponse::AlreadyManaged(_, _) => {
+            return Err("Эта раздача уже загружается для другой игры. Дождитесь завершения и повторите обновление.".into());
+        }
+        librqbit::AddTorrentResponse::ListOnly(_) => return Err("Торрент не добавлен".into()),
+    };
     // Игру могли удалить, пока искались метаданные.
     if state.game(&game.id).is_err() {
         let _ = session
@@ -1813,6 +1816,10 @@ pub(crate) async fn fetch_json_via_webview(
 /// Открывает страницу во встроенном окне, перехватывает скачанный файл
 /// и кладёт его в `dest_dir`.
 async fn webview_download(app: &AppHandle, opts: WebviewDownload<'_>) -> CmdResult<PathBuf> {
+    // На Linux WebKit может доставлять события загрузки всем окнам общего
+    // контекста. Одновременно держим только одно окно-получатель.
+    static WEBVIEW_DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = WEBVIEW_DOWNLOAD_LOCK.lock().await;
     let WebviewDownload {
         page,
         dest_dir,
