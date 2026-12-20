@@ -417,5 +417,10 @@
  "Не удалось обновить {0}: {1}": "{0} konnte nicht aktualisiert werden: {1}",
  "Укажите полный путь к папке игр": "Gib den vollständigen Pfad zum Spieleordner an",
  "Закройте игру — {0} нельзя заменить, пока она запущена": "Schließe das Spiel — {0} kann nicht ersetzt werden, solange es läuft",
- "{0}: обновление до {1} отложено — запущена игра": "{0}: Update auf {1} verschoben — ein Spiel läuft"
+ "{0}: обновление до {1} отложено — запущена игра": "{0}: Update auf {1} verschoben — ein Spiel läuft",
+ "Автообновление игр": "Automatische Spiel-Updates",
+ "Проверять обновления при запуске лаунчера и каждые 5 минут и автоматически скачивать их": "Beim Start des Launchers und alle 5 Minuten nach Updates suchen und sie automatisch herunterladen",
+ "Обновлений не найдено": "Keine Updates gefunden",
+ "Найдено обновлений: {0}": "Updates gefunden: {0}",
+ "Автообновление: «{0}»": "Automatisches Update: „{0}“"
 };

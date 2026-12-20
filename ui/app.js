@@ -733,7 +733,15 @@ async function showAppUpdate() {
 
 // ───────────── Обновления ─────────────
 
-async function checkUpdates(manual = false) {
+const AUTO_UPDATE_INTERVAL_MS = 5 * 60 * 1000;
+let autoUpdateTimer = null;
+function syncAutoUpdateSchedule() {
+  if (autoUpdateTimer) clearInterval(autoUpdateTimer);
+  autoUpdateTimer = state.settings?.autoUpdate
+    ? setInterval(() => checkUpdates(false, true), AUTO_UPDATE_INTERVAL_MS) : null;
+}
+
+async function checkUpdates(manual = false, autoApply = false) {
   const btn = $("#lib-check-updates");
   if (state.checkingUpdates) {
     if (manual) {
@@ -746,8 +754,9 @@ async function checkUpdates(manual = false) {
   state.checkingUpdates = true;
   if (btn) btn.disabled = manual;
   if (state.view === "library") renderLibrary();
+  let failed = null;
   try {
-    const r = await invoke("check_updates", { manual });
+    const r = await invoke("check_updates", { manual: manual || autoApply });
     state.updates = new Map(r.updates.map((u) => [u.id, u]));
     state.versions = { current: new Set(r.current), missing: new Set(r.missing), at: Date.now() };
     if (manual) {
@@ -760,6 +769,7 @@ async function checkUpdates(manual = false) {
       }
     }
   } catch (e) {
+    failed = e;
     console.warn("check_updates:", e);
     if (manual) {
       state.versions = null;
@@ -767,12 +777,33 @@ async function checkUpdates(manual = false) {
       snack(String(e));
     }
   }
+  // Свежий список фиксов мог подтянуться в библиотеку.
+  try { state.library = await invoke("library"); } catch {}
+
+  let autoStarted = 0;
+  if (!failed && autoApply && state.settings?.autoUpdate) {
+    for (const [id, u] of [...state.updates.entries()]) {
+      if (u.kind !== "game" || !u.entry) continue;
+      const g = state.library.find((x) => x.id === id);
+      if (!g || state.running.has(g.id) || g.status === "downloading" || g.updateFrom) continue;
+      try {
+        await invoke("start_game_update", { id: g.id, entry: u.entry });
+        state.updates.delete(g.id);
+        autoStarted++;
+        snack(t("Автообновление: «{0}»", [g.title]), "Загрузки", () => go("downloads"));
+      } catch (e) {
+        console.warn("auto_update:", g.id, e);
+      }
+    }
+    if (autoStarted) {
+      try { state.library = await invoke("library"); } catch {}
+    }
+  }
+
   const n = state.updates.size;
   $("#lib-badge").textContent = n;
   $("#lib-badge").classList.toggle("hidden", !n);
   if (state.view === "library") renderLibrary();
-  // Свежий список фиксов мог подтянуться в библиотеку.
-  try { state.library = await invoke("library"); } catch {}
   state.checkingUpdates = false;
   if (state.manualUpdateQueued) {
     state.manualUpdateQueued = false;
@@ -825,6 +856,7 @@ async function onLibraryAction(id, act, anchor) {
 }
 
 function gameMenu(g) {
+  const linux = state.system?.platform !== "windows";
   const items = [
     { icon: "tune", label: "Параметры запуска", run: () => gameSettings(g) },
     { icon: "exe", label: "Сменить exe", run: () => pickExe(g) },
@@ -1015,7 +1047,7 @@ async function gameSettings(g) {
         <span class="hint">Пусто — стандартный набор для Online-Fix</span></div>
       <dl class="kv body-s">
         <dt>exe</dt><dd style="word-break:break-all">${esc(g.exe || "—")}</dd>
-        <dt>Префикс</dt><dd style="word-break:break-all">${esc(g.prefixDir || `${g.dir}/prefix`)}</dd>
+        ${state.system?.platform === "windows" ? "" : `<dt>Префикс</dt><dd style="word-break:break-all">${esc(g.prefixDir || `${g.dir}/prefix`)}</dd>`}
       </dl>
     </div>
     <div class="dlg-actions"><button class="btn text" data-close>Отмена</button><button class="btn filled" id="gs-save">Сохранить</button></div>`, (dlg) => {
@@ -1141,6 +1173,7 @@ async function renderSettings() {
     $("#set-games-dir").value = settings.gamesDir;
     $("#set-prefixes-dir").value = settings.prefixesDir || "";
     $("#set-limit").value = settings.downloadLimitMbps || 0;
+    $("#set-auto-update").checked = !!settings.autoUpdate;
     const win = sys.platform === "windows";
     $("#proton-section").classList.toggle("hidden", win);
     $("#prefixes-row").classList.toggle("hidden", win);
@@ -1431,6 +1464,7 @@ function bind() {
     if (dir) { $("#set-prefixes-dir").value = dir; saveSettings({ prefixesDir: dir }); }
   };
   $("#set-limit").onchange = (e) => saveSettings({ downloadLimitMbps: Math.max(0, parseInt(e.target.value) || 0) });
+  $("#set-auto-update").onchange = async (e) => { await saveSettings({ autoUpdate: e.target.checked }); syncAutoUpdateSchedule(); };
   $("#set-umu").onchange = (e) => saveSettings({ useUmu: e.target.checked });
   $("#set-overlay").onchange = (e) => saveSettings({ steamOverlay: e.target.checked });
   $("#open-pm").onclick = () => protonManager();
@@ -1464,9 +1498,9 @@ async function init() {
   if (Wizard.shouldShow()) Wizard.open();
   invoke("app_version").then((v) => ($("#app-version").textContent = v)).catch(() => {});
   setTimeout(() => checkAppUpdate(false), 8000);
-  // Обновления: через пару секунд после старта и затем каждые 6 часов.
-  setTimeout(checkUpdates, 3000);
-  setInterval(checkUpdates, 6 * 3600 * 1000);
+  // Автообновление: при старте лаунчера и каждые 5 минут (если включено в настройках).
+  syncAutoUpdateSchedule();
+  if (state.settings?.autoUpdate) setTimeout(() => checkUpdates(false, true), 3000);
   pollDownloads();
   setInterval(pollDownloads, 1000);
   if (location.hash.length > 1) go(location.hash.slice(1));
@@ -1494,7 +1528,7 @@ async function mockInvoke(cmd, args) {
     case "library": return lib;
     case "running_games": return [];
     case "downloads": return [{ id: "7dtd", state: "live", progressBytes: 6.2e9, totalBytes: 17.6e9, speedBps: 12.4e6, etaSecs: 920 }];
-    case "get_settings": return { gamesDir: "~/Games/OnlineFix-Launcher", source: "arachnel", proton: null, useUmu: false, downloadLimitMbps: 0, protonLog: false, prefixesDir: null };
+    case "get_settings": return { gamesDir: "~/Games/OnlineFix-Launcher", source: "arachnel", proton: null, useUmu: false, downloadLimitMbps: 0, protonLog: false, prefixesDir: null, autoUpdate: false };
     case "proton_releases": return { kind: args?.kind, title: "GE-Proton", latestName: "GE-Proton Latest", latestInstalled: "GE-Proton11-12", latestPath: "~/.steam/root/compatibilitytools.d/GE-Proton Latest",
       releases: [["GE-Proton11-12", "2026-11-10", 0], ["GE-Proton11-11", "2026-10-28", 1], ["GE-Proton11-10", "2026-10-12", 0], ["GE-Proton10-25", "2026-09-30", 1], ["GE-Proton10-24", "2026-09-14", 0]]
         .map(([tag, d, inst]) => ({ tag, published: d, size: 512e6, installed: inst ? `~/.steam/root/compatibilitytools.d/${tag}` : null })) };

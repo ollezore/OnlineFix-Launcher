@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "build:pacman": "bash packaging/arch/build-pacman.sh",
     "tauri": "tauri"
   },
   "devDependencies": {
