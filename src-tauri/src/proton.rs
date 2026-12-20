@@ -950,7 +950,12 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     if spec.online_fix {
         cmd.env("SteamAppId", SPACEWAR_APPID)
             .env("SteamGameId", SPACEWAR_APPID)
-            .env("SteamOverlayGameId", SPACEWAR_APPID);
+            // При запуске лаунчера через Steam идентификатор оверлея относится
+            // к ярлыку Steam и должен передаваться дочерней игре без замены.
+            .env("SteamOverlayGameId", overlay_game_id(
+                spec.steam_overlay,
+                std::env::var("SteamOverlayGameId").ok().as_deref(),
+            ));
         let ov = spec
             .dll_overrides
             .filter(|s| !s.trim().is_empty())
@@ -975,6 +980,21 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     }
     cmd.stdin(Stdio::null());
     Ok(cmd.spawn()?)
+}
+
+fn overlay_game_id(enabled: bool, inherited: Option<&str>) -> String {
+    inherited
+        .filter(|id| enabled && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(SPACEWAR_APPID)
+        .to_string()
+}
+
+#[test]
+fn preserves_steam_shortcut_overlay_id() {
+    assert_eq!(overlay_game_id(true, Some("12345678901234567890")), "12345678901234567890");
+    assert_eq!(overlay_game_id(true, None), SPACEWAR_APPID);
+    assert_eq!(overlay_game_id(true, Some("invalid")), SPACEWAR_APPID);
+    assert_eq!(overlay_game_id(false, Some("123")), SPACEWAR_APPID);
 }
 
 /// Префикс уже создан (Proton кладёт его в `<compat>/pfx`).
