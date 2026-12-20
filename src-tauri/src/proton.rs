@@ -886,7 +886,8 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     std::fs::create_dir_all(spec.compat_dir)?;
     let workdir = spec.exe.parent().unwrap_or(spec.compat_dir);
 
-    let mut cmd = if spec.use_umu && umu_available() {
+    let via_umu = spec.use_umu && umu_available();
+    let mut cmd = if via_umu {
         let mut c = command("umu-run");
         c.env("PROTONPATH", spec.proton_dir)
             .env("WINEPREFIX", spec.compat_dir.join("pfx"))
@@ -913,31 +914,49 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     cmd.args(&spec.args).current_dir(workdir);
 
     cmd.env("STEAM_COMPAT_DATA_PATH", spec.compat_dir);
-    if let Some(root) = steam_root() {
+    let steam = steam_root();
+    let mut overlay_renderers = Vec::new();
+    if let Some(root) = &steam {
         // Оверлей Steam (Shift+Tab): Steam сам подгружает его в игры через LD_PRELOAD
         // (OpenGL) и Vulkan-слой (DXVK/VKD3D). При запуске мимо Steam делаем то же самое.
         if spec.steam_overlay {
-            let libs: Vec<String> = ["ubuntu12_32", "ubuntu12_64"]
-                .iter()
-                .map(|d| root.join(d).join("gameoverlayrenderer.so"))
-                .filter(|p| p.is_file())
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            if !libs.is_empty() {
-                // sys::command удаляет пути AppImage из окружения дочернего
-                // процесса. Не возвращаем сюда исходный LD_PRELOAD: библиотеки
-                // из размонтированного AppImage ломают запуск Proton.
+            let manifests = dirs::data_dir().map(|d| d.join("vulkan/implicit_layer.d"));
+            overlay_renderers = [
+                ("i386", "steamrt32", "ubuntu12_32"),
+                ("x86_64", "steamrt64", "ubuntu12_64"),
+            ]
+            .into_iter()
+            .filter_map(|(arch, runtime, legacy)| {
+                let manifest = manifests.as_ref().and_then(|dir| {
+                    std::fs::read(dir.join(format!("steamoverlay_{arch}.json"))).ok()
+                });
+                steam_overlay_renderer(root, runtime, legacy, manifest.as_deref())
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+            if !overlay_renderers.is_empty() {
                 let mut pre = match cmd.get_envs().find(|(key, _)| *key == "LD_PRELOAD") {
                     Some((_, value)) => value.map(|v| v.to_string_lossy().into_owned()).unwrap_or_default(),
                     None => std::env::var("LD_PRELOAD").unwrap_or_default(),
                 };
-                for l in libs {
-                    if !pre.is_empty() {
-                        pre.push(':');
+                // Если Steam уже указал библиотеки оверлея, используем его набор.
+                // Одновременная загрузка версий из steamrt и ubuntu12 конфликтует.
+                let inherited_overlay = pre
+                    .split(|ch: char| ch == ':' || ch.is_ascii_whitespace())
+                    .any(|path| {
+                        Path::new(path)
+                            .file_name()
+                            .is_some_and(|name| name == "gameoverlayrenderer.so")
+                    });
+                if !inherited_overlay {
+                    for renderer in &overlay_renderers {
+                        if !pre.is_empty() {
+                            pre.push(':');
+                        }
+                        pre.push_str(renderer);
                     }
-                    pre.push_str(&l);
+                    cmd.env("LD_PRELOAD", pre);
                 }
-                cmd.env("LD_PRELOAD", pre);
             }
             cmd.env("ENABLE_VK_LAYER_VALVE_steam_overlay_1", "1");
         }
@@ -970,7 +989,20 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     }
 
     match spec.log_file.and_then(|p| std::fs::File::create(p).ok()) {
-        Some(f) => {
+        Some(mut f) => {
+            if spec.steam_overlay {
+                use std::io::Write;
+
+                let backend = if via_umu { "umu" } else { "direct Proton" };
+                let _ = writeln!(f, "Launcher: backend={backend}, Steam running={}", is_steam_running());
+                let _ = writeln!(f, "Launcher: Steam root={steam:?}");
+                let _ = writeln!(f, "Launcher: overlay renderers={overlay_renderers:?}");
+                if std::env::var_os("VK_LOADER_DEBUG").is_none()
+                    && !cmd.get_envs().any(|(key, _)| key == "VK_LOADER_DEBUG")
+                {
+                    cmd.env("VK_LOADER_DEBUG", "error,warn,layer");
+                }
+            }
             let f2 = f.try_clone()?;
             cmd.stdout(f).stderr(f2);
         }
@@ -980,6 +1012,50 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
     }
     cmd.stdin(Stdio::null());
     Ok(cmd.spawn()?)
+}
+
+fn steam_overlay_renderer(
+    root: &Path,
+    runtime: &str,
+    legacy: &str,
+    manifest: Option<&[u8]>,
+) -> Option<PathBuf> {
+    // Выбираем renderer из той же поставки Steam, что и Vulkan-слой.
+    let layer = manifest.and_then(|json| serde_json::from_slice::<serde_json::Value>(json).ok());
+    let runtime_layer = layer
+        .as_ref()
+        .and_then(|value| value["layer"]["library_path"].as_str())
+        .and_then(|path| Path::new(path).parent())
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir == runtime);
+    let dirs = if runtime_layer { [runtime, legacy] } else { [legacy, runtime] };
+    dirs.into_iter()
+        .map(|dir| root.join(dir).join("gameoverlayrenderer.so"))
+        .find(|path| path.is_file())
+}
+
+#[test]
+fn selects_renderer_matching_steam_vulkan_layer() -> std::io::Result<()> {
+    let root = std::env::temp_dir().join(format!("ofl-overlay-{}", std::process::id()));
+    let runtime = root.join("steamrt64/gameoverlayrenderer.so");
+    let legacy = root.join("ubuntu12_64/gameoverlayrenderer.so");
+    for path in [&runtime, &legacy] {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, [])?;
+    }
+    let manifest = br#"{"layer":{"library_path":"/steam/steamrt64/steamoverlayvulkanlayer.so"}}"#;
+    let renderer = |manifest: Option<&[u8]>| {
+        steam_overlay_renderer(&root, "steamrt64", "ubuntu12_64", manifest)
+    };
+    assert_eq!(renderer(Some(manifest)), Some(runtime.clone()));
+    assert_eq!(renderer(None), Some(legacy.clone()));
+    std::fs::remove_file(&runtime)?;
+    assert_eq!(renderer(Some(manifest)), Some(legacy.clone()));
+    std::fs::remove_file(legacy)?;
+    std::fs::remove_dir(root.join("steamrt64"))?;
+    std::fs::remove_dir(root.join("ubuntu12_64"))?;
+    std::fs::remove_dir(root)?;
+    Ok(())
 }
 
 fn overlay_game_id(enabled: bool, inherited: Option<&str>) -> String {
