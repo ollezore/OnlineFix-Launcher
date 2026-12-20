@@ -23,7 +23,7 @@ mod popular;
 mod proton;
 mod sys;
 
-use catalog::CatalogEntry;
+use catalog::{CatalogEntry, Fetch};
 use library::{Game, Settings, Status};
 use librqbit::api::TorrentIdOrHash;
 use librqbit::{
@@ -53,6 +53,8 @@ pub struct AppState {
     pending: Mutex<HashMap<String, std::time::Instant>>,
     /// id игры -> pid запущенного процесса (игра или установщик).
     running: Mutex<HashMap<String, u32>>,
+    /// Игры/установщики, которые пользователь остановил кнопкой «Остановить».
+    stopped: Mutex<std::collections::HashSet<String>>,
     /// Кэш обложек: название игры -> URL картинки (None — не найдено в Steam).
     covers: Mutex<HashMap<String, Option<String>>>,
 }
@@ -65,8 +67,12 @@ impl AppState {
         self.data_dir.join("settings.json")
     }
     fn save_games(&self) {
+        // Снимок и запись под одним замком: иначе более старый снимок
+        // мог бы записаться поверх свежего.
+        static ORDER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _order = ORDER.lock();
         let games = self.games.lock().clone();
-        if let Err(e) = library::save_json(&self.games_file(), &games) {
+        if let Err(e) = library::save_json_with_backup(&self.games_file(), &games) {
             eprintln!("library save error: {e}");
         }
     }
@@ -125,6 +131,24 @@ impl AppState {
             })?;
         Ok(PathBuf::from(chosen.path))
     }
+}
+
+/// Библиотека: битый файл не превращаем молча в пустую библиотеку (следующее
+/// сохранение затёрло бы его) — откладываем копию и берём резервную.
+fn load_library(path: &Path) -> Vec<Game> {
+    match library::try_load_json::<Vec<Game>>(path) {
+        Ok(Some(g)) => return g,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("library.json повреждён: {e}");
+            let keep = path.with_extension(format!("json.broken-{}", library::now()));
+            let _ = std::fs::copy(path, keep);
+        }
+    }
+    library::try_load_json::<Vec<Game>>(&path.with_extension("json.bak"))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn notify(app: &AppHandle) {
@@ -203,9 +227,23 @@ async fn start_torrent(app: AppHandle, game: Game) -> CmdResult<()> {
                     let _ = s.delete(TorrentIdOrHash::Id(handle.id()), false).await;
                 }
                 state.torrents.lock().remove(&id);
+                let release_files = handle
+                    .with_metadata(|meta| {
+                        meta.file_infos
+                            .iter()
+                            .map(|f| game.download_dir().join(&f.relative_filename))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                state.update(&id, |g| g.release_files = release_files.clone());
                 let updating = state.game(&id).map(|g| g.update_from.is_some()).unwrap_or(false);
                 if updating {
-                    finish_update_download(&app2, &id).await;
+                    let executables: Vec<PathBuf> = release_files
+                        .iter()
+                        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+                        .cloned()
+                        .collect();
+                    finish_update_download(&app2, &id, &executables).await;
                 } else {
                     state.update(&id, |g| {
                         if g.status == Status::Downloading {
@@ -385,10 +423,10 @@ async fn get_catalog(
 ) -> CmdResult<catalog::CatalogResp> {
     let cache = state.data_dir.join("cache");
     if catalog.as_deref() == Some("onlinefix") {
-        return load_onlinefix(&app, &cache, refresh).await;
+        return load_onlinefix(&app, &cache, Fetch::catalog(refresh)).await;
     }
     let source = state.settings.lock().source.clone();
-    catalog::load(&cache, &source, refresh).await.map_err(err)
+    catalog::load(&cache, &source, Fetch::catalog(refresh)).await.map_err(err)
 }
 
 /// Новинки с самого FreeTP, которых ещё нет в базе.
@@ -396,7 +434,7 @@ async fn get_catalog(
 async fn fresh_catalog(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<CatalogEntry>> {
     let cache = state.data_dir.join("cache");
     let source = state.settings.lock().source.clone();
-    let base = catalog::load(&cache, &source, false).await.map_err(err)?;
+    let base = catalog::load(&cache, &source, Fetch::Cached).await.map_err(err)?;
     let known = base
         .entries
         .iter()
@@ -432,7 +470,7 @@ async fn fresh_torrent(app: &AppHandle, game: &Game, page: &str) -> CmdResult<Ve
 async fn load_onlinefix(
     app: &AppHandle,
     cache: &Path,
-    refresh: bool,
+    mode: Fetch,
 ) -> CmdResult<catalog::CatalogResp> {
     #[derive(Serialize, Deserialize, Default)]
     struct Meta {
@@ -467,7 +505,7 @@ async fn load_onlinefix(
             },
         )
     };
-    if !refresh && fresh {
+    if mode == Fetch::Cached && fresh {
         if let Ok(r) = from_cache() {
             return Ok(r);
         }
@@ -507,6 +545,7 @@ async fn load_onlinefix(
             );
             Ok(resp)
         }
+        None if mode == Fetch::Live => Err(format!("База Online-Fix недоступна: {}", errors.join("; "))),
         None => from_cache().map_err(|_| {
             format!(
                 "Не удалось загрузить базу Online-Fix: {}",
@@ -527,7 +566,7 @@ async fn add_game(
     // dir — папка, выбранная пользователем в диалоге; внутри неё создаётся папка игры.
     let games_dir = match dir.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()) {
         Some(d) => {
-            let p = PathBuf::from(d);
+            let p = expand_home(PathBuf::from(d));
             if !p.is_absolute() {
                 return Err("Укажите полный путь к папке".into());
             }
@@ -602,6 +641,34 @@ struct AppUpdate {
 static PENDING_APP_UPDATE: std::sync::Mutex<Option<tauri_plugin_updater::Update>> = std::sync::Mutex::new(None);
 
 #[tauri::command]
+fn sync_titlebar(window: tauri::WebviewWindow, background: u32, foreground: u32, dark: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Dwm::*;
+        let Ok(hwnd) = window.hwnd() else { return };
+        // CSS #RRGGBB → COLORREF 0x00BBGGRR.
+        let color = |rgb: u32| rgb.swap_bytes() >> 8;
+        for (attribute, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
+            (DWMWA_CAPTION_COLOR, color(background)),
+            (DWMWA_TEXT_COLOR, color(foreground)),
+            (DWMWA_BORDER_COLOR, color(background)),
+        ] {
+            // SAFETY: HWND получен у текущего окна, DWM синхронно читает DWORD.
+            // Старые версии Windows могут не поддерживать отдельные атрибуты.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd.0, attribute as u32, std::ptr::from_ref(&value).cast(),
+                    std::mem::size_of_val(&value) as u32,
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (window, background, foreground, dark);
+}
+
+#[tauri::command]
 fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
@@ -633,7 +700,7 @@ async fn install_app_update(app: AppHandle) -> CmdResult<()> {
         .ok_or("Сначала проверьте обновления")?;
     let app2 = app.clone();
     let (mut got, mut last) = (0u64, 0u64);
-    u.download_and_install(
+    let res = u.download_and_install(
         move |chunk, total| {
             got += chunk as u64;
             if let Some(t) = total.filter(|t| *t > 0) {
@@ -646,8 +713,12 @@ async fn install_app_update(app: AppHandle) -> CmdResult<()> {
         },
         || {},
     )
-    .await
-    .map_err(|e| format!("Не удалось обновить: {e}. Скачайте новую версию со страницы релизов."))?;
+    .await;
+    if let Err(e) = res {
+        // Оставляем найденное обновление: «Обновить» можно нажать ещё раз.
+        *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
+        return Err(format!("Не удалось обновить: {e}. Скачайте новую версию со страницы релизов."));
+    }
     app.restart()
 }
 
@@ -665,36 +736,64 @@ struct UpdateInfo {
     fix_title: Option<String>,
 }
 
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheck {
+    total: usize,
+    updates: Vec<UpdateInfo>,
+    /// Игры, у которых стоит самая свежая раздача из базы.
+    current: Vec<String>,
+    /// Игры, которых в базе нет: версию сравнить не с чем.
+    missing: Vec<String>,
+}
+
 /// Сравнивает библиотеку с базами. Заодно подтягивает свежий список фиксов
 /// к играм и дату раздачи к старым записям.
 #[tauri::command]
-async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Vec<UpdateInfo>> {
+async fn check_updates(app: AppHandle, state: State<'_, AppState>, manual: bool) -> CmdResult<UpdateCheck> {
+    let mode = if manual { Fetch::Live } else { Fetch::Cached };
     let games = state.games.lock().clone();
     if games.is_empty() {
-        return Ok(vec![]);
+        return Ok(UpdateCheck::default());
     }
     let cache = state.data_dir.join("cache");
     let source = state.settings.lock().source.clone();
     let mut entries: Vec<CatalogEntry> = vec![];
     if games.iter().any(|g| g.source != "onlinefix") {
-        if let Ok(r) = catalog::load(&cache, &source, false).await {
+        if let Ok(r) = catalog::load(&cache, &source, mode).await {
             entries.extend(r.entries);
         }
     }
     if games.iter().any(|g| g.source == "onlinefix") {
-        if let Ok(r) = load_onlinefix(&app, &cache, false).await {
+        if let Ok(r) = load_onlinefix(&app, &cache, mode).await {
             entries.extend(r.entries);
         }
     }
-    if entries.is_empty() {
+    let skip = |g: &Game| matches!(g.status, Status::Downloading | Status::Preparing | Status::Installing) || g.update_from.is_some();
+    // Страницы игр на самом FreeTP: база отстаёт на недели, а новинок в ней нет вовсе.
+    let site: HashMap<String, CatalogEntry> = fresh::articles(
+        games
+            .iter()
+            .filter(|g| g.source != "onlinefix" && !skip(g))
+            .filter_map(|g| Some((g.id.clone(), g.article_url.clone()?)))
+            .collect(),
+    )
+    .await
+    .into_iter()
+    .collect();
+    if entries.is_empty() && site.is_empty() {
         return Err("Базы недоступны — проверить обновления не получилось".into());
     }
     let src = |s: &str| if s == "onlinefix" { "onlinefix" } else { "freetp" };
+    let rel = fresh::release_key;
+    let day = |d: &str| d.get(..10).unwrap_or(d).to_string();
 
     let mut out = vec![];
-    let mut patches: Vec<(String, Option<String>, Option<Vec<catalog::Addon>>)> = vec![];
+    let mut current = vec![];
+    let mut missing = vec![];
+    let mut patches: Vec<(String, String, Option<String>, Option<Vec<catalog::Addon>>)> = vec![];
     for g in &games {
-        if g.status == Status::Downloading || g.update_from.is_some() {
+        if skip(g) {
             continue;
         }
         let key = library::norm_title(if g.catalog_title.is_empty() { &g.title } else { &g.catalog_title });
@@ -702,32 +801,67 @@ async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
             .iter()
             .filter(|e| src(&e.source) == src(&g.source) && library::norm_title(&e.title) == key)
             .collect();
-        if same.is_empty() {
+        let on_site = site.get(&g.id);
+        if same.is_empty() && on_site.is_none() {
+            missing.push(g.id.clone());
             continue;
         }
-        let own = same.iter().find(|e| e.info_hash == g.info_hash).copied();
+        let installed = rel(&g.release);
+        let same_release = |e: &CatalogEntry| {
+            e.info_hash == g.info_hash || (!g.magnet.is_empty() && e.magnet == g.magnet)
+        };
+        let same_version = |e: &CatalogEntry| {
+            same_release(e)
+                || (!installed.is_empty() && rel(&e.release) == installed)
+                || fresh::compare_versions(&e.release, &g.release) == Some(std::cmp::Ordering::Equal)
+        };
+        let own = same
+            .iter()
+            .find(|e| same_release(e))
+            .copied()
+            .or_else(|| on_site.filter(|s| same_release(s)));
         let my_date = if !g.upload_date.is_empty() {
             g.upload_date.clone()
         } else {
             own.map(|e| e.upload_date.clone()).unwrap_or_default()
         };
-        let newest = same.iter().max_by(|a, b| a.upload_date.cmp(&b.upload_date)).copied();
-        if let Some(n) = newest {
-            let newer = if my_date.is_empty() { own.is_none() } else { n.upload_date > my_date };
-            if n.info_hash != g.info_hash && newer {
+        // Сайт главнее базы: что выложено на странице игры, то и последняя версия.
+        let mut site_checked = false;
+        if let Some(s) = on_site {
+            if same_version(s) {
+                site_checked = true;
+            } else if fresh::compare_versions(&s.release, &g.release) != Some(std::cmp::Ordering::Less)
+                && (my_date.is_empty() || day(&s.upload_date) >= day(&my_date)) {
+                // Если эта раздача уже есть в базе — берём её: там настоящий magnet.
+                let n = same.iter().find(|e| rel(&e.release) == rel(&s.release)).copied().unwrap_or(s);
                 out.push(UpdateInfo { id: g.id.clone(), kind: "game".into(), entry: Some(n.clone()), fix_title: None });
                 continue;
             }
         }
+        let newest = same.iter().max_by(|a, b| a.upload_date.cmp(&b.upload_date)).copied();
+        if let (false, Some(n)) = (site_checked, newest) {
+            let newer = if my_date.is_empty() { own.is_none() } else { n.upload_date > my_date };
+            if !same_version(n) && newer
+                && fresh::compare_versions(&n.release, &g.release) != Some(std::cmp::Ordering::Less) {
+                out.push(UpdateInfo { id: g.id.clone(), kind: "game".into(), entry: Some(n.clone()), fix_title: None });
+                continue;
+            }
+        }
+        if site_checked || newest.is_some_and(same_version) {
+            current.push(g.id.clone());
+        } else {
+            missing.push(g.id.clone());
+        }
         // Свежий список вариантов фикса для нашей раздачи.
-        let addons = own.map(|e| e.addons.clone());
+        let addons = own.map(|e| e.addons.clone()).filter(|a| !a.is_empty() || !g.addons_applied);
         patches.push((
             g.id.clone(),
+            g.magnet.clone(),
             g.upload_date.is_empty().then(|| my_date.clone()).filter(|d| !d.is_empty()),
             addons.clone(),
         ));
         let list = addons.unwrap_or_else(|| g.addons.clone());
-        if let (true, Some(t)) = (g.addons_applied, &g.addon_applied) {
+        if let (true, Some(t)) = (g.install_kind != 2 && g.addons_applied, &g.addon_applied) {
             let fixes: Vec<&catalog::Addon> = list.iter().filter(|a| a.is_fix()).collect();
             if !fixes.is_empty() && !fixes.iter().any(|a| &a.title == t) {
                 out.push(UpdateInfo {
@@ -741,8 +875,8 @@ async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
     }
     if !patches.is_empty() {
         let mut list = state.games.lock();
-        for (id, date, addons) in patches {
-            if let Some(g) = list.iter_mut().find(|g| g.id == id) {
+        for (id, magnet, date, addons) in patches {
+            if let Some(g) = list.iter_mut().find(|g| g.id == id && g.magnet == magnet && !skip(g)) {
                 if let Some(d) = date {
                     g.upload_date = d;
                 }
@@ -754,7 +888,7 @@ async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
         drop(list);
         state.save_games();
     }
-    Ok(out)
+    Ok(UpdateCheck { total: games.len(), updates: out, current, missing })
 }
 
 /// Обновляет игру до новой раздачи. Качаем в ту же папку: librqbit проверит
@@ -762,22 +896,21 @@ async fn check_updates(app: AppHandle, state: State<'_, AppState>) -> CmdResult<
 /// настройки) не трогаем.
 #[tauri::command]
 async fn start_game_update(app: AppHandle, state: State<'_, AppState>, id: String, entry: CatalogEntry) -> CmdResult<()> {
-    let g = state.game(&id)?;
     if state.running.lock().contains_key(&id) {
         return Err("Сначала закройте игру".into());
     }
-    if state.games.lock().iter().any(|x| x.id != id && x.info_hash == entry.info_hash) {
-        return Err("Эта раздача уже есть в библиотеке отдельной игрой".into());
-    }
-    // Старый торрент, если он ещё в сессии, убираем (файлы оставляем).
-    let old_handle = state.torrents.lock().remove(&id);
-    if let Some(h) = old_handle {
-        if let Ok(s) = state.session().await {
-            let _ = s.delete(TorrentIdOrHash::Id(h.id()), false).await;
+    {
+        let mut games = state.games.lock();
+        if games.iter().any(|x| x.id != id && x.info_hash == entry.info_hash) {
+            return Err("Эта раздача уже есть в библиотеке отдельной игрой".into());
         }
-    }
-    let old = g.release.clone();
-    state.update(&id, |g| {
+        let g = games.iter_mut().find(|g| g.id == id).ok_or("Игра не найдена")?;
+        if matches!(g.status, Status::Downloading | Status::Preparing | Status::Installing)
+            || g.update_from.is_some()
+        {
+            return Err("Дождитесь завершения текущей операции с игрой".into());
+        }
+        let old = g.release.clone();
         g.magnet = entry.magnet.clone();
         g.info_hash = entry.info_hash.clone();
         g.release = entry.release.clone();
@@ -790,9 +923,11 @@ async fn start_game_update(app: AppHandle, state: State<'_, AppState>, id: Strin
         g.addons = entry.addons.clone();
         g.addons_applied = false; // addon_applied оставляем — поставим тот же вариант
         g.update_from = Some(old);
+        g.update_exes.clear();
         g.status = Status::Downloading;
         g.last_error = None;
-    });
+    }
+    state.save_games();
     notify(&app);
     let game = state.game(&id)?;
     let app2 = app.clone();
@@ -805,26 +940,51 @@ async fn start_game_update(app: AppHandle, state: State<'_, AppState>, id: Strin
     Ok(())
 }
 
+fn updated_exe<'a>(old: &Path, files: &'a [PathBuf]) -> Option<&'a Path> {
+    if let Some(exact) = files.iter().find(|p| p.as_path() == old) {
+        return Some(exact);
+    }
+    let name = old.file_name()?;
+    let mut matches = files.iter().filter(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    let candidate = matches.next()?;
+    matches.next().is_none().then_some(candidate.as_path())
+}
+
+#[test]
+fn update_uses_only_new_torrent_executables() {
+    let old = Path::new("old/game.exe");
+    let mut files = vec![PathBuf::from("new/Game.exe")];
+    assert_eq!(updated_exe(old, &files), Some(files[0].as_path()));
+    files.push("second/game.exe".into());
+    assert_eq!(updated_exe(old, &files), None);
+    files.push(old.to_owned());
+    assert_eq!(updated_exe(old, &files), Some(old));
+    assert_eq!(updated_exe(old, &[]), None);
+}
+
 /// Обновление скачано. Портативная игра (exe прямо в раздаче) сразу готова —
 /// переставляем фикс; игре с установщиком нужно запустить установку снова.
-async fn finish_update_download(app: &AppHandle, id: &str) {
+async fn finish_update_download(app: &AppHandle, id: &str, executables: &[PathBuf]) {
     let state = app.state::<AppState>();
     let Ok(g) = state.game(id) else { return };
-    let portable = g
-        .exe
-        .as_ref()
-        .is_some_and(|e| e.starts_with(g.download_dir()) && e.is_file());
-    if portable {
+    let previous = g.exe.as_deref().filter(|e| e.starts_with(g.download_dir()));
+    let selected = previous.and_then(|old| updated_exe(old, executables)).filter(|p| p.is_file());
+    if let Some(exe) = selected {
         state.update(id, |g| {
+            g.exe = Some(exe.to_owned());
             g.status = Status::Installed;
             g.update_from = None;
         });
         notify(app);
+        if g.install_kind == 2 {
+            toast(app, format!("«{}» обновлена", g.title));
+            return;
+        }
         let fix = g
             .addon_applied
             .as_ref()
             .and_then(|t| g.addons.iter().position(|a| a.is_fix() && &a.title == t))
-            .or_else(|| (g.install_kind != 2).then(|| g.addons.iter().position(|a| a.is_fix())).flatten());
+            .or_else(|| g.addons.iter().position(|a| a.is_fix()));
         match fix {
             Some(i) => match apply_addons(app.clone(), state.clone(), id.to_string(), Some(i)).await {
                 Ok(_) => toast(app, format!("«{}» обновлена, фикс поставлен заново", g.title)),
@@ -832,8 +992,20 @@ async fn finish_update_download(app: &AppHandle, id: &str) {
             },
             None => toast(app, format!("«{}» обновлена", g.title)),
         }
+    } else if previous.is_some() && executables.iter().any(|p| !files::looks_like_installer(p)) {
+        state.update(id, |g| {
+            g.exe = None;
+            g.update_exes = executables.to_vec();
+            g.status = Status::NeedsExe;
+        });
+        toast(app, format!("Обновление «{}» скачано — выберите EXE новой версии", g.title));
     } else {
-        state.update(id, |g| g.status = Status::Downloaded);
+        state.update(id, |g| {
+            if previous.is_some() {
+                g.exe = None;
+            }
+            g.status = Status::Downloaded;
+        });
         toast(app, format!("Обновление «{}» скачано — нажмите «Установить»", g.title));
     }
     notify(app);
@@ -853,16 +1025,22 @@ async fn popular(state: State<'_, AppState>, refresh: bool) -> CmdResult<Vec<u32
         .map_err(err)
 }
 
+/// Async + spawn_blocking: проверка файлов фикса обходит папки игр, а синхронные
+/// команды Tauri выполняются в главном потоке и подвешивали бы интерфейс.
 #[tauri::command]
-fn library(state: State<AppState>) -> Vec<Game> {
+async fn library(state: State<'_, AppState>) -> CmdResult<Vec<Game>> {
     let mut games = state.games.lock().clone();
-    for g in games.iter_mut() {
-        g.fix_detected = g
-            .exe
-            .as_deref()
-            .is_some_and(|exe| files::fix_present(&game_root_for_fix(exe)));
-    }
-    games
+    tokio::task::spawn_blocking(move || {
+        for g in games.iter_mut() {
+            g.fix_detected = g
+                .exe
+                .as_deref()
+                .is_some_and(|exe| files::fix_present(&game_root_for_fix(exe)));
+        }
+        games
+    })
+    .await
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -929,8 +1107,12 @@ async fn remove_game(
         }
     }
     let pid = state.running.lock().get(&id).copied();
+    state.stopped.lock().insert(id.clone());
     if let Ok(p) = state.resolve_proton(&game) {
         proton::kill(&p, &game.compat_dir(), pid);
+    }
+    if pid.is_some() {
+        kill_game_processes(&game);
     }
     state.games.lock().retain(|g| g.id != id);
     state.save_games();
@@ -975,8 +1157,10 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
     let state = app.state::<AppState>();
     let id = id.to_string();
     let game = state.game(&id)?;
-    if state.running.lock().contains_key(&id) {
-        return Err("Установщик уже запущен".into());
+    if matches!(game.status, Status::Downloading | Status::Preparing | Status::Installing)
+        || state.running.lock().contains_key(&id)
+    {
+        return Err("Дождитесь завершения текущей операции с игрой".into());
     }
     state.update(&id, |g| {
         g.status = Status::Installing;
@@ -989,14 +1173,35 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
     if installer.is_none() {
         let dl = game.download_dir();
         let ex = game.extracted_dir();
-        installer = tokio::task::spawn_blocking({
-            let dl = dl.clone();
-            move || files::find_installer(&dl)
+        // Известны файлы раздачи — ищем только среди них (в папке могут остаться
+        // установщик и архивы прошлой версии).
+        let only = game.release_files.clone();
+        let found = tokio::task::spawn_blocking({
+            let (dl, only) = (dl.clone(), only.clone());
+            move || {
+                let installer = if only.is_empty() {
+                    files::find_installer(&dl)
+                } else {
+                    files::find_installer_among(&dl, &only)
+                };
+                let archives = files::find_archives(&dl)
+                    .into_iter()
+                    .filter(|a| only.is_empty() || only.contains(a))
+                    .collect::<Vec<_>>();
+                (installer, archives)
+            }
         })
-        .await
-        .map_err(err)?;
+        .await;
+        let (found_installer, archives) = match found {
+            Ok(x) => x,
+            Err(e) => {
+                state.update(&id, |g| g.status = Status::Downloaded);
+                notify(app);
+                return Err(e.to_string());
+            }
+        };
+        installer = found_installer;
         if installer.is_none() {
-            let archives = files::find_archives(&dl);
             // Распаковываем и при повторной установке (например, после обновления) — 7z -y перезапишет.
             if !archives.is_empty() {
                 toast(app, "Распаковка архивов…");
@@ -1008,7 +1213,8 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
                     anyhow::Ok(())
                 })
                 .await
-                .map_err(err)?;
+                .map_err(err)
+                .and_then(|r| r.map_err(err));
                 if let Err(e) = res {
                     state.update(&id, |g| {
                         g.status = Status::Downloaded;
@@ -1020,7 +1226,7 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
             }
             installer = tokio::task::spawn_blocking(move || files::find_installer(&ex))
                 .await
-                .map_err(err)?;
+                .unwrap_or(None);
         }
     }
 
@@ -1128,6 +1334,7 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
             return Err(e.to_string());
         }
     };
+    state.stopped.lock().remove(&id);
     state.running.lock().insert(id.clone(), first.id());
     notify(app);
 
@@ -1140,6 +1347,10 @@ async fn install_game_impl(app: &AppHandle, id: &str, chosen: Option<PathBuf>) -
         let mut status = first.wait().ok();
         for (i, (_, args)) in attempts.iter().enumerate().skip(1) {
             if has_exes(&target) {
+                break;
+            }
+            // Пользователь сам остановил установщик — второй раз не открываем.
+            if state.stopped.lock().contains(&id) {
                 break;
             }
             // Inno: 2 — отменили до начала, 5 — во время установки. Не навязываемся.
@@ -1214,6 +1425,10 @@ async fn find_executables(state: State<'_, AppState>, id: String) -> CmdResult<V
 }
 
 fn find_executables_blocking(g: &Game) -> Vec<String> {
+    if g.status == Status::NeedsExe && !g.update_exes.is_empty() {
+        return g.update_exes.iter().filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned()).collect();
+    }
     let mut out = vec![];
     // Папка, куда установщик поставил игру (наша или найденная в реестре).
     let mut known = vec![g.target_install_dir()];
@@ -1288,12 +1503,16 @@ async fn set_executable(
     }
     // Выбрали установщик из раздачи — это не игра, его надо запустить как установку.
     let g0 = state.game(&id)?;
+    if matches!(g0.status, Status::Downloading | Status::Preparing | Status::Installing) {
+        return Err("Дождитесь завершения текущей операции с игрой".into());
+    }
     if is_release_installer(&g0, &p) {
         install_game_impl(&app, &id, Some(p)).await?;
         return Ok("Это установщик — запускаю установку игры".into());
     }
     state.update(&id, |g| {
         g.exe = Some(p);
+        g.update_exes.clear();
         g.status = Status::Installed;
     });
     notify(&app);
@@ -1303,6 +1522,9 @@ async fn set_executable(
     if g.update_from.is_some() {
         state.update(&id, |g| g.update_from = None);
         notify(&app);
+    }
+    if g.install_kind == 2 {
+        return Ok("Готово к запуску".into());
     }
     let fixes = g.addons.iter().filter(|a| a.is_fix()).count();
     // Тот же вариант фикса, что стоял раньше (после обновления игры) — ставим без вопросов.
@@ -1316,10 +1538,10 @@ async fn set_executable(
             Err(e) => Ok(format!("Игра готова, но фикс не поставился: {e}")),
         };
     }
-    if g.install_kind != 2 && fixes > 1 && !g.addons_applied {
+    if fixes > 1 && !g.addons_applied {
         return Ok(format!("Готово к запуску. Для игры есть {fixes} варианта фикса — выберите в меню «Установить фикс»"));
     }
-    if g.install_kind != 2 && fixes == 1 && !g.addons_applied {
+    if fixes == 1 && !g.addons_applied {
         return match apply_addons(app.clone(), state, id, None).await {
             Ok(n) => Ok(format!("Готово. Фикс установлен ({n} файлов)")),
             Err(e) => Ok(format!("Игра готова, но фикс не поставился: {e}")),
@@ -1639,6 +1861,9 @@ async fn webview_download(app: &AppHandle, opts: WebviewDownload<'_>) -> CmdResu
                         .map(|n| n.to_os_string())
                         .unwrap_or_else(|| "download.bin".into());
                     *destination = dest.join(name);
+                    // Файл с тем же именем от прошлой загрузки: иначе сторож ниже
+                    // принял бы старый файл за только что скачанный.
+                    let _ = std::fs::remove_file(&*destination);
                     *target_dl.lock() = Some(destination.clone());
                 }
                 DownloadEvent::Finished { path, success, .. } => match (success, path) {
@@ -1665,6 +1890,7 @@ async fn webview_download(app: &AppHandle, opts: WebviewDownload<'_>) -> CmdResu
 
     // Ждём событие от WebView, а параллельно следим за самим файлом:
     // если он появился и его размер перестал меняться — считаем, что скачан.
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
     let watch = {
         let target = target.clone();
         async move {
@@ -1675,10 +1901,18 @@ async fn webview_download(app: &AppHandle, opts: WebviewDownload<'_>) -> CmdResu
                 let Some(p) = target.lock().clone() else {
                     continue;
                 };
-                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let meta = std::fs::metadata(&p).ok();
+                // Только файл, записанный этой загрузкой.
+                let fresh = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|t| t >= started);
+                let size = meta.filter(|_| fresh).map(|m| m.len()).unwrap_or(0);
                 if size > 0 && size == last {
                     stable += 1;
-                    if stable >= 3 {
+                    // Запасной путь, если событие «готово» не пришло: ждём дольше,
+                    // чтобы короткая пауза в загрузке не отдала недокачанный файл.
+                    if stable >= 10 {
                         return Ok(p);
                     }
                 } else {
@@ -1726,6 +1960,9 @@ fn launch_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<
     if state.running.lock().contains_key(&id) {
         return Err("Игра уже запущена".into());
     }
+    if g.status != Status::Installed {
+        return Err("Дождитесь завершения установки игры".into());
+    }
     let exe = g.exe.clone().ok_or("Не выбран exe игры")?;
     if !exe.is_file() {
         state.update(&id, |g| g.status = Status::NeedsExe);
@@ -1763,7 +2000,7 @@ fn launch_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<
         proton_dir: &proton_dir,
         compat_dir: &g.compat_dir(),
         exe: &exe,
-        args: g.launch_args.split_whitespace().map(String::from).collect(),
+        args: proton::split_quoted(&g.launch_args),
         use_umu,
         online_fix: g.spacewar,
         dll_overrides: Some(g.dll_overrides.clone()),
@@ -1772,6 +2009,7 @@ fn launch_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<
         steam_overlay,
     })
     .map_err(err)?;
+    state.stopped.lock().remove(&id);
     state.running.lock().insert(id.clone(), child.id());
     let started = library::now();
     state.update(&id, |g| g.last_played = Some(started));
@@ -1779,13 +2017,23 @@ fn launch_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<
 
     let app2 = app.clone();
     let log_on = log_enabled(&state);
+    let proc_root = process_root(&g, &exe);
     std::thread::spawn(move || {
         let status = child.wait();
         let state = app2.state::<AppState>();
+        // Windows: многие игры перезапускают себя (лаунчер → настоящий exe) и сразу
+        // выходят. Пока в папке игры живут её процессы — считаем игру запущенной.
+        let mut relaunched = false;
+        while sys::IS_WINDOWS && !state.stopped.lock().contains(&id) {
+            let Some(&pid) = sys::processes_under(&proc_root).first() else { break };
+            relaunched = true;
+            state.running.lock().insert(id.clone(), pid);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
         state.running.lock().remove(&id);
         let played = library::now().saturating_sub(started);
         // Игра закрылась почти сразу с ошибкой — скорее всего, не запустилась.
-        if played < 8 {
+        if played < 8 && !relaunched {
             if let Ok(st) = &status {
                 if !st.success() {
                     let hint = if sys::IS_WINDOWS {
@@ -1806,6 +2054,34 @@ fn launch_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<
     Ok(())
 }
 
+/// Папка, процессы из которой относятся к игре (для отслеживания и остановки на Windows).
+fn process_root(g: &Game, exe: &Path) -> PathBuf {
+    if exe.starts_with(&g.dir) {
+        return g.dir.clone();
+    }
+    if let Some(d) = g.install_dir.as_ref().filter(|d| exe.starts_with(d)) {
+        return d.clone();
+    }
+    let root = game_root_for_fix(exe);
+    // Не корень диска: там лежат чужие программы.
+    if root.parent().is_some() && root.components().count() > 2 {
+        root
+    } else {
+        exe.parent().map(Path::to_path_buf).unwrap_or_else(|| exe.to_path_buf())
+    }
+}
+
+/// Windows: добить процессы игры, перезапустившей саму себя (pid в `running` мог устареть).
+fn kill_game_processes(g: &Game) {
+    if !sys::IS_WINDOWS {
+        return;
+    }
+    let Some(exe) = g.exe.as_deref() else { return };
+    for pid in sys::processes_under(&process_root(g, exe)) {
+        proton::kill(Path::new(""), Path::new(""), Some(pid));
+    }
+}
+
 fn log_enabled(state: &AppState) -> bool {
     state.settings.lock().proton_log
 }
@@ -1815,7 +2091,9 @@ fn stop_game(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<()
     let g = state.game(&id)?;
     let proton_dir = state.resolve_proton(&g)?;
     let pid = state.running.lock().get(&id).copied();
+    state.stopped.lock().insert(id.clone());
     proton::kill(&proton_dir, &g.compat_dir(), pid);
+    kill_game_processes(&g);
     notify(&app);
     Ok(())
 }
@@ -1872,12 +2150,17 @@ async fn cover(
     let found = covers::lookup(&title, article.as_deref())
         .await
         .map_err(err)?;
+    let file = state.data_dir.join("cache/covers-v2.json");
     let snapshot = {
         let mut map = state.covers.lock();
         map.insert(title, found.clone());
         map.clone()
     };
-    let _ = library::save_json(&state.data_dir.join("cache/covers-v2.json"), &snapshot);
+    tokio::task::spawn_blocking(move || {
+        // Порядок записей не важен: каждый снимок содержит все обложки на момент вставки,
+        // а save_json атомарен — файл не бьётся.
+        let _ = library::save_json(&file, &snapshot);
+    });
     Ok(found)
 }
 
@@ -1891,6 +2174,9 @@ fn get_settings(state: State<AppState>) -> Settings {
 #[tauri::command]
 fn save_settings(state: State<AppState>, mut settings: Settings) -> CmdResult<()> {
     settings.games_dir = expand_home(settings.games_dir);
+    if !settings.games_dir.is_absolute() {
+        return Err("Укажите полный путь к папке игр".into());
+    }
     settings.prefixes_dir = settings
         .prefixes_dir
         .filter(|p| !p.as_os_str().is_empty())
@@ -1901,6 +2187,13 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> CmdResult<()
         }
     }
     library::save_json(&state.settings_file(), &settings).map_err(err)?;
+    // Лимит скорости — сразу, без перезапуска (сессия торрентов создаётся один раз).
+    if let Some(s) = state.session.get() {
+        let bps = (settings.download_limit_mbps > 0)
+            .then(|| NonZeroU32::new(settings.download_limit_mbps.saturating_mul(1024 * 1024)))
+            .flatten();
+        s.ratelimits.set_download_bps(bps);
+    }
     *state.settings.lock() = settings;
     Ok(())
 }
@@ -2062,7 +2355,7 @@ async fn install_proton(
         }
         m.insert(key.clone(), flag.clone());
     }
-    let (a1, a2) = (app.clone(), app.clone());
+    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
     let res = proton::install_proton(
         kind,
         tag.as_deref(),
@@ -2072,6 +2365,7 @@ async fn install_proton(
         },
         move |msg| toast(&a2, msg),
         &flag,
+        move || a3.state::<AppState>().running.lock().is_empty(),
     )
     .await;
     if let Some(m) = PROTON_CANCEL.lock().as_mut() {
@@ -2125,7 +2419,7 @@ pub fn run() {
                 settings.migrate();
                 let _ = library::save_json(&data_dir.join("settings.json"), &settings);
             }
-            let mut games: Vec<Game> = library::load_json(&data_dir.join("library.json"));
+            let mut games = load_library(&data_dir.join("library.json"));
             // Прерванные установки откатываем в «скачано».
             for g in games.iter_mut() {
                 if matches!(g.status, Status::Installing | Status::Preparing) {
@@ -2147,13 +2441,36 @@ pub fn run() {
                 torrents: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
                 running: Mutex::new(HashMap::new()),
+                stopped: Mutex::new(Default::default()),
                 covers: Mutex::new(covers_cache),
             });
             // «… Latest» версии Proton обновляются сами при запуске (Linux).
             {
                 let h = app.handle().clone();
+                let h2 = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    proton::update_latest_all(move |msg| toast(&h, msg)).await;
+                    let latest_key = |kind| proton_job_key(kind, &None, true).0;
+                    proton::update_latest_all(
+                        move |msg| toast(&h, msg),
+                        move |kind| {
+                            let mut m = PROTON_CANCEL.lock();
+                            let m = m.get_or_insert_with(HashMap::new);
+                            let key = latest_key(kind);
+                            if m.contains_key(&key) {
+                                return None;
+                            }
+                            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            m.insert(key, flag.clone());
+                            Some(flag)
+                        },
+                        move |kind| {
+                            if let Some(m) = PROTON_CANCEL.lock().as_mut() {
+                                m.remove(&latest_key(kind));
+                            }
+                        },
+                        move || h2.state::<AppState>().running.lock().is_empty(),
+                    )
+                    .await;
                 });
             }
             // Самопроверка загрузки базы Online-Fix: LINFIX_SELFTEST=onlinefix linfix.exe
@@ -2161,7 +2478,7 @@ pub fn run() {
                 let h = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let cache = h.state::<AppState>().data_dir.join("cache");
-                    match load_onlinefix(&h, &cache, true).await {
+                    match load_onlinefix(&h, &cache, Fetch::Refresh).await {
                         Ok(r) => println!(
                             "SELFTEST ok: {} игр, {}, свежая {}",
                             r.entries.len(),
@@ -2209,6 +2526,7 @@ pub fn run() {
             check_updates,
             start_game_update,
             app_version,
+            sync_titlebar,
             steam_page,
             check_app_update,
             install_app_update,

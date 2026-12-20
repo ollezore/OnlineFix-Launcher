@@ -22,6 +22,10 @@ const state = {
   catalogs: {},     // сгруппированные каталоги по вкладкам
   catMeta: {},      // { origin, newest } по вкладкам
   updates: new Map(), // id игры → { kind: "game" | "fix", entry, fixTitle }
+  // Итог последней проверки версий: null — ещё не проверяли.
+  versions: null, // { current: Set<id>, missing: Set<id>, at: ms, error }
+  checkingUpdates: false,
+  manualUpdateQueued: false,
   popular: null,    // Map: id статьи FreeTP → место в рейтинге посещаемости
   query: "",
   library: [],
@@ -422,11 +426,12 @@ function applyFilter() {
 function renderMore() {
   const grid = $("#catalog-grid");
   const next = state.filtered.slice(state.shown, state.shown + 60);
-  const owned = new Set(state.library.map((g) => g.infoHash));
+  // И по magnet: у новинок с FreeTP после скачивания хеш заменяется настоящим.
+  const owned = new Set(state.library.flatMap((g) => [g.infoHash, g.magnet].filter(Boolean)));
   grid.insertAdjacentHTML("beforeend", next.map((g, i) => {
     const idx = state.shown + i;
     const v = g.latest;
-    const have = g.versions.some((x) => owned.has(x.infoHash));
+    const have = g.versions.some((x) => owned.has(x.infoHash) || (x.magnet && owned.has(x.magnet)));
     return `<button class="card sl" data-idx="${idx}">
       ${coverHTML(g.title, kindTag(v.installKind) + (g.rank && g.rank <= 100 && (state.sort === "popular" || state.filter === "top") ? `<span class="rank">#${g.rank}</span>` : ""), v.articleUrl)}
       <div class="body">
@@ -584,14 +589,46 @@ function gameChecks(g) {
   ];
 }
 
+// Номер версии из названия раздачи: «Lethal Company v73 by Pioneer» → v73.
+function releaseVersion(r) {
+  const s = r || "";
+  const m = /(?:^|[\s(_-])(v|ver\.?\s*|build\s*)(\d[\w.-]*)/i.exec(s);
+  if (m) return (/^v$/i.test(m[1]) ? "v" : "") + m[2];
+  const n = /(?:^|\s)(\d+(?:\.\d+){1,3}[a-z]?)(?=\s|$)/i.exec(s);
+  return n ? n[1] : "";
+}
+
+// Четвёртый шаг — актуальность версии по базе. [состояние, текст, иконка, действие, подсказка]
+function versionCheck(g, upd) {
+  if (g.status === "downloading") return null;
+  const v = releaseVersion(g.release);
+  if (upd?.kind === "game") {
+    const nv = releaseVersion(upd.entry.release);
+    return ["new", nv ? t("Доступна версия {0}", [nv]) : "Есть новая версия", "download", "update", upd.entry.release];
+  }
+  const vs = state.versions;
+  if (!vs) return state.checkingUpdates ? ["wait", "Проверяю версию…", "refresh"] : null;
+  if (vs.current.has(g.id)) return ["ok", v ? t("Версия {0} актуальна", [v]) : "Версия актуальна", "check", "", t("Проверено {0}", [fmtClock(vs.at)])];
+  if (vs.missing.has(g.id)) return ["none", "Версию не проверить", "info", "", "Нет данных для сравнения версий"];
+  return null;
+}
+
+function fmtClock(ms) {
+  return new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function checksHTML(g, upd) {
   const ic = { ok: "check", no: "close", wait: "download", none: "close" };
-  const items = gameChecks(g);
-  if (upd?.kind === "fix") items[2] = ["new", `Новый фикс · ${shortFix(upd.fixTitle)}`, "refresh"];
-  return `<div class="checks">${items.map(([st, text, ico], i) => {
-    const clickable = i === 2 && (st === "no" || st === "new") && g.exe;
-    return `<span class="check ${st}${clickable ? " sl" : ""}" ${clickable ? `data-act="fix" title="Установить фикс"` : ""}>${icon(ico || ic[st])}${esc(text)}</span>`;
-  }).join("")}</div>`;
+  const items = gameChecks(g).map(([st, text, ico], i) => {
+    const act = i === 2 && (st === "no" || st === "new") && g.exe ? "fix" : "";
+    return [st, text, ico, act, act ? "Установить фикс" : ""];
+  });
+  if (upd?.kind === "fix" && g.exe) items[2] = ["new", `Новый фикс · ${shortFix(upd.fixTitle)}`, "refresh", "fix", "Установить фикс"];
+  const ver = versionCheck(g, upd);
+  if (ver) items.push(ver);
+  return `<div class="checks">${items.map(([st, text, ico, act, tip]) =>
+    `<span class="check ${st}${act ? " sl" : ""}"${act ? ` data-act="${act}"` : ""}${tip ? ` title="${esc(t(tip))}"` : ""}>${icon(ico || ic[st])}${esc(t(text))}</span>`
+  ).join("")}</div>`;
 }
 
 function renderLibrary() {
@@ -611,7 +648,8 @@ function renderLibrary() {
     if (g.updateFrom && g.status === "downloading") label = "Обновляется";
     if (g.updateFrom && g.status === "downloaded") label = "Обновление скачано — нажмите «Установить»";
     if (g.lastError) [label, cls] = ["Ошибка", "err"];
-    const upd = state.updates.get(g.id);
+    const busy = g.updateFrom || ["downloading", "preparing", "installing"].includes(g.status);
+    const upd = busy ? undefined : state.updates.get(g.id);
     const dl = state.downloads[g.id];
     const pct = dl && dl.totalBytes ? (dl.progressBytes / dl.totalBytes) * 100 : 0;
 
@@ -695,12 +733,39 @@ async function showAppUpdate() {
 
 // ───────────── Обновления ─────────────
 
-async function checkUpdates() {
+async function checkUpdates(manual = false) {
+  const btn = $("#lib-check-updates");
+  if (state.checkingUpdates) {
+    if (manual) {
+      state.manualUpdateQueued = true;
+      if (btn) btn.disabled = true;
+      snack(t("Проверяю версию…"));
+    }
+    return;
+  }
+  state.checkingUpdates = true;
+  if (btn) btn.disabled = manual;
+  if (state.view === "library") renderLibrary();
   try {
-    const list = await invoke("check_updates");
-    state.updates = new Map(list.map((u) => [u.id, u]));
+    const r = await invoke("check_updates", { manual });
+    state.updates = new Map(r.updates.map((u) => [u.id, u]));
+    state.versions = { current: new Set(r.current), missing: new Set(r.missing), at: Date.now() };
+    if (manual) {
+      const n = r.updates.filter((u) => u.kind === "game").length;
+      const checked = r.current.length + n;
+      if (!checked || checked < r.total) {
+        snack(t("Проверено игр: {0} из {1}. Доступно обновлений игр: {2}", [checked, r.total, n]));
+      } else {
+        snack(n ? t("Обновления есть у игр: {0}", [n]) : t("Все игры обновлены до последней версии"));
+      }
+    }
   } catch (e) {
     console.warn("check_updates:", e);
+    if (manual) {
+      state.versions = null;
+      state.updates.clear();
+      snack(String(e));
+    }
   }
   const n = state.updates.size;
   $("#lib-badge").textContent = n;
@@ -708,6 +773,12 @@ async function checkUpdates() {
   if (state.view === "library") renderLibrary();
   // Свежий список фиксов мог подтянуться в библиотеку.
   try { state.library = await invoke("library"); } catch {}
+  state.checkingUpdates = false;
+  if (state.manualUpdateQueued) {
+    state.manualUpdateQueued = false;
+    return checkUpdates(true);
+  }
+  if (btn) btn.disabled = false;
   if (state.view === "library") renderLibrary();
 }
 
@@ -719,14 +790,14 @@ async function updateGame(g) {
     icon: "download",
     title: `Обновить «${g.title}»?`,
     text: `${esc(g.release)} → <b>${esc(u.entry.release)}</b> (${esc(u.entry.fileSize)}, ${fmtDate(u.entry.uploadDate)}).<br><br>
-      Новая раздача скачается в ту же папку: совпадающие файлы не качаются заново, сохранения и настройки в префиксе останутся.<br><br>
-      ${portable ? "Фикс поставится заново автоматически." : "После загрузки нажмите «Установить» — установщик обновит игру, затем фикс поставится сам."}`,
+      Новая раздача скачается в ту же папку: совпадающие файлы не качаются заново, сохранения и настройки в префиксе останутся.${portable ? "" : "<br><br>После загрузки нажмите «Установить»."}`,
     ok: "Обновить",
   });
   if (!ok) return;
   try {
     await invoke("start_game_update", { id: g.id, entry: u.entry });
     state.updates.delete(g.id);
+    state.versions?.current.delete(g.id);
     $("#lib-badge").textContent = state.updates.size;
     $("#lib-badge").classList.toggle("hidden", !state.updates.size);
     snack(`Обновляю «${g.title}»`, "Загрузки", () => go("downloads"));
@@ -763,8 +834,9 @@ function gameMenu(g) {
   if (g.addons?.length && g.exe)
     items.push({ icon: "wrench", label: g.addonsApplied ? "Сменить или переустановить фикс…" : "Установить фикс…", run: () => applyFix(g) });
   items.push("-",
-    { icon: "folder", label: "Папка игры", run: () => invoke("open_dir", { id: g.id, which: g.exe ? "exe" : "root" }).catch(fail) },
-    { icon: "folder", label: "Префикс (drive_c)", run: () => invoke("open_dir", { id: g.id, which: "prefix" }).catch(fail) });
+    { icon: "folder", label: "Папка игры", run: () => invoke("open_dir", { id: g.id, which: g.exe ? "exe" : "root" }).catch(fail) });
+  if (state.system?.platform === "linux")
+    items.push({ icon: "folder", label: "Префикс (drive_c)", run: () => invoke("open_dir", { id: g.id, which: "prefix" }).catch(fail) });
   items.push({ icon: "open", label: g.articleUrl ? "Страница на FreeTP" : "Найти на FreeTP", run: () => invoke("open_url", { url: freetpUrl(g) }).catch(fail) });
   items.push("-", { icon: "delete", label: "Удалить", danger: true, run: () => removeGame(g) });
   return items;
@@ -1001,7 +1073,38 @@ function renderDownloads() {
     box.innerHTML = `<div class="empty">${icon("download")}<span class="title-l">Нет активных загрузок</span></div>`;
     return;
   }
-  box.innerHTML = `<div class="list">${games.map((g) => {
+  const rows = games.map((g) => downloadRow(g));
+  // Опрос идёт раз в секунду. Если пересоздавать весь список, клик, попавший
+  // между нажатием и отпусканием кнопки, теряется — поэтому правим строки на месте.
+  const list = $(".list", box);
+  const ids = list ? $$(":scope > .list-item", list).map((el) => el.dataset.id) : [];
+  if (list && ids.length === rows.length && rows.every((r, i) => r.id === ids[i])) {
+    rows.forEach((r, i) => {
+      const el = list.children[i];
+      const tmp = document.createElement("div");
+      tmp.innerHTML = r.html;
+      const fresh = tmp.firstElementChild;
+      // Прогресс: только ширину и класс, чтобы не сбить анимацию волны.
+      const bar = $(".progress", el), nbar = $(".progress", fresh);
+      bar.className = nbar.className;
+      $("i", bar).style.width = $("i", nbar).style.width;
+      $(".body-s", el).innerHTML = $(".body-s", fresh).innerHTML;
+      $(".label-l", el).textContent = $(".label-l", fresh).textContent;
+      $(".title-m", el).textContent = $(".title-m", fresh).textContent;
+      const btn = $('[data-dl]:not([data-dl="remove"])', el), nbtn = $('[data-dl]:not([data-dl="remove"])', fresh);
+      if (btn.dataset.dl !== nbtn.dataset.dl) {
+        btn.dataset.dl = nbtn.dataset.dl;
+        btn.title = nbtn.title;
+        btn.innerHTML = nbtn.innerHTML;
+      }
+    });
+    return;
+  }
+  box.innerHTML = `<div class="list">${rows.map((r) => r.html).join("")}</div>`;
+}
+
+function downloadRow(g) {
+  {
     const d = state.downloads[g.id];
     const pct = d && d.totalBytes ? (d.progressBytes / d.totalBytes) * 100 : 0;
     const paused = d?.state === "paused";
@@ -1015,7 +1118,7 @@ function renderDownloads() {
           ? ` · <span style="color:var(--md-tertiary)">похоже, у раздачи нет сидов. Подождите или выберите другую версию в каталоге</span>` : ""}`
       : init ? "Проверяю файлы…"
       : `${t("{0} из {1}", [fmtBytes(d.progressBytes), fmtBytes(d.totalBytes)])} · ${paused ? t("пауза") : t("{0}/с · осталось {1}", [fmtBytes(d.smooth), fmtTime(d.etaSmooth)])}`;
-    return `<div class="list-item" data-id="${esc(g.id)}">
+    return { id: g.id, html: `<div class="list-item" data-id="${esc(g.id)}">
       <div class="lead">${icon("download")}</div>
       <div class="grow">
         <div class="title-m">${esc(g.title)}</div>
@@ -1025,8 +1128,8 @@ function renderDownloads() {
       <span class="label-l">${init || failed ? "" : pct.toFixed(1) + "%"}</span>
       <button class="icon-btn sl" data-dl="${paused || failed ? "resume" : "pause"}" title="${failed ? "Повторить" : paused ? "Продолжить" : "Пауза"}">${icon(paused || failed ? "play" : "pause")}</button>
       <button class="icon-btn sl" data-dl="remove" title="Отменить">${icon("close")}</button>
-    </div>`;
-  }).join("")}</div>`;
+    </div>` };
+  }
 }
 
 // ───────────── Настройки ─────────────
@@ -1259,6 +1362,7 @@ function bind() {
 
   let timer;
   $("#search").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { state.query = e.target.value; applyFilter(); }, 150); };
+  $("#lib-check-updates").onclick = () => checkUpdates(true);
   $("#refresh-catalog").onclick = (e) => { e.preventDefault(); loadCatalog(true).then(() => { loadPopular(true); checkUpdates(); }); };
   $$("#catalog-tabs .tab").forEach((t) => (t.onclick = () => switchCatalog(t.dataset.catalog)));
   const SORTS = { popular: "Популярные", new: "Новые", "size-desc": "Сначала большие", "size-asc": "Сначала маленькие", az: "По алфавиту" };
@@ -1399,9 +1503,10 @@ async function mockInvoke(cmd, args) {
     case "dir_info": return { fs: /mnt/.test(args.path) ? "fuseblk" : "ext4", unsuitable: /mnt/.test(args.path), freeBytes: 412e9 };
     case "cover": return null;
     case "popular": return [2266, 6618, 749, 5458];
-    case "check_updates": return [
+    case "check_updates": return { total: lib.length, updates: [
       { id: "lethal", kind: "game", entry: { title: "Lethal Company", release: "Lethal Company v73 by Pioneer", magnet: "", infoHash: "a9", fileSize: "1.2 GB", uploadDate: "2026-11-20T10:00:00", installKind: 2, addons: [], source: "freetp" } },
-      { id: "sched", kind: "fix", fixTitle: "Schedule-I-Multiplayer-Fix-Online-v1.3.exe" }];
+      { id: "sched", kind: "fix", fixTitle: "Schedule-I-Multiplayer-Fix-Online-v1.3.exe" }],
+      current: lib.filter((g) => !["lethal"].includes(g.id)).slice(0, -1).map((g) => g.id), missing: lib.slice(-1).map((g) => g.id) };
     case "find_executables": return ["/home/user/Games/OnlineFix-Launcher/7dtd/download/7DaysToDie.exe"];
     default: return null;
   }

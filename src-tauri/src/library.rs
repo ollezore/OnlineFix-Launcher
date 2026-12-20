@@ -83,6 +83,13 @@ pub struct Game {
     /// Идёт обновление: имя прошлой раздачи (для подписи «v1 → v2»).
     #[serde(default)]
     pub update_from: Option<String>,
+    /// Только EXE новой раздачи, пока пользователь выбирает файл запуска.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_exes: Vec<PathBuf>,
+    /// Файлы текущей раздачи (после скачивания). Установщик и архивы ищем только
+    /// среди них: после обновления в папке остаются файлы прошлой версии.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_files: Vec<PathBuf>,
     /// Префикс Proton не в папке игры (выбран отдельно или папка игры на NTFS/exFAT).
     #[serde(default)]
     pub prefix_dir: Option<PathBuf>,
@@ -138,6 +145,8 @@ impl Game {
             upload_date: e.upload_date.clone(),
             catalog_title: e.title.clone(),
             update_from: None,
+            update_exes: Vec::new(),
+            release_files: Vec::new(),
             prefix_dir: None,
             install_dir: None,
         }
@@ -170,7 +179,7 @@ pub struct Settings {
     pub proton: Option<String>,
     /// Запускать через umu-run, если установлен.
     pub use_umu: bool,
-    /// Ограничение скорости загрузки, МБ/с (0 — без лимита). Применяется при старте.
+    /// Ограничение скорости загрузки, МБ/с (0 — без лимита). Меняется на ходу.
     #[serde(default)]
     pub download_limit_mbps: u32,
     /// Писать логи Proton в <игра>/proton.log (по умолчанию выключено).
@@ -242,12 +251,84 @@ pub fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
+/// Читает JSON, различая «файла нет» (Ok(None)) и «файл битый» (Err).
+pub fn try_load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> anyhow::Result<Option<T>> {
+    let b = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let b = b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b);
+    Ok(Some(serde_json::from_slice(b)?))
+}
+
+/// Все записи JSON идут по очереди: несколько потоков могут сохранять один файл.
+static SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    let data = serde_json::to_vec_pretty(value)?;
+    let _guard = SAVE_LOCK.lock();
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(tmp, path)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
+}
+
+/// Сохраняет с резервной копией прошлой версии (`<file>.bak`).
+pub fn save_json_with_backup<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    if matches!(try_load_json::<serde_json::Value>(path), Ok(Some(_))) {
+        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    }
+    save_json(path, value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn corrupt_primary_does_not_replace_backup() {
+        let dir = std::env::temp_dir().join(format!("ofl-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.json");
+        let backup = file.with_extension("json.bak");
+        std::fs::write(&file, b"broken").unwrap();
+        std::fs::write(&backup, b"[42]").unwrap();
+        super::save_json_with_backup(&file, &vec![7]).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"[42]");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_saves_stay_valid() {
+        let dir = std::env::temp_dir().join(format!("ofl-save-{}", std::process::id()));
+        let file = dir.join("x.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let f = file.clone();
+                std::thread::spawn(move || {
+                    for j in 0..50 {
+                        super::save_json(&f, &vec![i * 1000 + j; 200]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let v: Option<Vec<u32>> = super::try_load_json(&file).unwrap();
+        assert_eq!(v.unwrap().len(), 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

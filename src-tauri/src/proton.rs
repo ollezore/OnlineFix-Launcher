@@ -365,6 +365,8 @@ struct GhRelease {
 fn http() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent("OnlineFix-Launcher")
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()?)
 }
 
@@ -603,6 +605,7 @@ pub async fn install_proton(
     progress: impl Fn(u8),
     status: impl Fn(String),
     cancel: &std::sync::atomic::AtomicBool,
+    can_replace: impl Fn() -> bool,
 ) -> anyhow::Result<(String, bool)> {
     use futures_util::StreamExt;
     use std::sync::atomic::Ordering;
@@ -681,13 +684,11 @@ pub async fn install_proton(
     let _ = tokio::fs::remove_dir_all(&work).await;
     tokio::fs::create_dir_all(&work).await?;
     // GNU tar сам определяет gzip/xz/zstd по содержимому.
-    let ok = command("tar")
-        .arg("-xf")
-        .arg(&tmp)
-        .arg("-C")
-        .arg(&work)
-        .status()
-        .map(|s| s.success())
+    let mut tar = command("tar");
+    tar.arg("-xf").arg(&tmp).arg("-C").arg(&work);
+    // Распаковка 500+ МБ идёт десятки секунд — не держим поток async-рантайма.
+    let ok = tokio::task::spawn_blocking(move || tar.status().map(|s| s.success()).unwrap_or(false))
+        .await
         .unwrap_or(false);
     let _ = tokio::fs::remove_file(&tmp).await;
     let top = std::fs::read_dir(&work)
@@ -703,6 +704,11 @@ pub async fn install_proton(
         dir.join(top.file_name().unwrap_or_default())
     };
     if target.exists() {
+        // Папку, из которой сейчас запущена игра, не заменяем.
+        if !can_replace() {
+            let _ = tokio::fs::remove_dir_all(&work).await;
+            anyhow::bail!("Закройте игру — {title} нельзя заменить, пока она запущена");
+        }
         let _ = tokio::fs::remove_dir_all(&target).await;
     }
     let moved = tokio::fs::rename(&top, &target).await;
@@ -738,19 +744,33 @@ pub fn remove_proton(path: &str) -> anyhow::Result<()> {
 }
 
 /// Обновляет все установленные «… Latest» до свежих версий (при запуске лаунчера).
-pub async fn update_latest_all(status: impl Fn(String)) {
+/// `start(kind)` регистрирует загрузку (флаг отмены; None — уже идёт вручную),
+/// `finish(kind)` снимает регистрацию, `can_replace` — можно ли заменить папку
+/// (нет запущенных игр).
+pub async fn update_latest_all(
+    status: impl Fn(String),
+    start: impl Fn(ProtonKind) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    finish: impl Fn(ProtonKind),
+    can_replace: impl Fn() -> bool,
+) {
     if IS_WINDOWS {
         return;
     }
-    let never = std::sync::atomic::AtomicBool::new(false);
     for kind in ALL_KINDS {
         let Some(have) = latest_installed_tag(kind) else { continue };
         let Ok(rel) = fetch_release(kind, None).await else { continue };
         if rel.tag_name == have {
             continue;
         }
+        if !can_replace() {
+            status(format!("{}: обновление до {} отложено — запущена игра", kind.latest_dir_name(), rel.tag_name));
+            continue;
+        }
+        let Some(flag) = start(kind) else { continue };
         status(format!("Обновляю {} до {}…", kind.latest_dir_name(), rel.tag_name));
-        match install_proton(kind, None, true, |_| {}, |_| {}, &never).await {
+        let res = install_proton(kind, None, true, |_| {}, |_| {}, &flag, &can_replace).await;
+        finish(kind);
+        match res {
             Ok((tag, _)) => status(format!("{} обновлён: {}", kind.latest_dir_name(), tag)),
             Err(e) => status(format!("Не удалось обновить {}: {}", kind.latest_dir_name(), e)),
         }
@@ -930,6 +950,9 @@ fn spawn_proton(spec: RunSpec) -> anyhow::Result<Child> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| ONLINEFIX_DLL_OVERRIDES.to_string());
         cmd.env("WINEDLLOVERRIDES", ov);
+    } else if let Some(ov) = spec.dll_overrides.filter(|s| !s.trim().is_empty()) {
+        // Свои overrides игры действуют и без Spacewar.
+        cmd.env("WINEDLLOVERRIDES", ov);
     }
     for (k, v) in spec.extra_env {
         cmd.env(k, v);
@@ -1029,7 +1052,8 @@ pub fn kill(proton_dir: &Path, compat_dir: &Path, pid: Option<u32>) {
 
 /// Разбирает строку `KEY=VAL KEY2=VAL2` из настроек игры.
 pub fn parse_env(s: &str) -> Vec<(String, String)> {
-    s.split_whitespace()
+    split_quoted(s)
+        .into_iter()
         .filter_map(|kv| {
             kv.split_once('=')
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1037,8 +1061,48 @@ pub fn parse_env(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Делит строку по пробелам, как оболочка: `-name "My Name" A='x y'` →
+/// [`-name`, `My Name`, `A=x y`]. Кавычки " и ' внутри слова тоже работают.
+pub fn split_quoted(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                has = true;
+            }
+            None if c.is_whitespace() => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                has = false;
+            }
+            None => cur.push(c),
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quoted_args() {
+        use super::{parse_env, split_quoted};
+        assert_eq!(split_quoted(r#"-dx11  -name "My Name" ''"#), vec!["-dx11", "-name", "My Name", ""]);
+        assert_eq!(
+            parse_env("DXVK_HUD=fps A='x y' B=\"1 2\""),
+            vec![("DXVK_HUD".into(), "fps".into()), ("A".into(), "x y".into()), ("B".into(), "1 2".into())]
+        );
+    }
+
     use super::{contains_version, host_arch, natural_cmp, pick_asset, windows_cmdline_args};
     use std::cmp::Ordering::*;
 

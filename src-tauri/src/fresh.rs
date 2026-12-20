@@ -58,15 +58,37 @@ pub async fn load(cache_dir: &Path, known: &HashSet<u32>, refresh: bool) -> anyh
     }
 }
 
+fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
+        .timeout(Duration::from_secs(20))
+        .build()?)
+}
+
+/// Текущая раздача прямо со страниц игр на FreeTP (для проверки версий).
+/// Возвращает пары (ключ, раздача) для тех страниц, которые удалось разобрать.
+pub async fn articles<K: Send + 'static>(urls: Vec<(K, String)>) -> Vec<(K, CatalogEntry)> {
+    let Ok(c) = client() else { return vec![] };
+    stream::iter(urls)
+        .map(|(k, url)| {
+            let c = &c;
+            async move {
+                let html = page(c, &url).await.ok()?;
+                Some((k, parse_article(&html, &url)?))
+            }
+        })
+        .buffer_unordered(4)
+        .filter_map(|x| async move { x })
+        .collect()
+        .await
+}
+
 async fn page(c: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     Ok(c.get(url).send().await?.error_for_status()?.text().await?)
 }
 
 async fn fetch(known: &HashSet<u32>, old: &[CatalogEntry], refresh: bool) -> anyhow::Result<Vec<CatalogEntry>> {
-    let c = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36")
-        .timeout(Duration::from_secs(20))
-        .build()?;
+    let c = client()?;
     let min_id = known.iter().max().copied().unwrap_or(0).saturating_sub(ID_MARGIN);
 
     let mut wanted: Vec<(u32, String)> = vec![];
@@ -137,6 +159,44 @@ fn plain(s: &str) -> String {
         .join(" ")
 }
 
+// Сохраняем границы числовых компонентов, даже если разделитель — пробел.
+pub fn release_key(name: &str) -> String {
+    let mut key = String::new();
+    let mut separator = false;
+    for c in name.to_lowercase().chars() {
+        if c.is_alphanumeric() {
+            if separator && c.is_ascii_digit() && key.ends_with(|p: char| p.is_ascii_digit()) {
+                key.push('.');
+            }
+            key.push(c);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    key
+}
+
+fn version(name: &str) -> Option<(bool, Vec<u64>)> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[\s(_-])(?:(v(?:er\.?)?|build)\s*(\d+(?:\.\d+)*)|(\d+(?:\.\d+)+))(?:$|[\s)_-])").unwrap()
+    });
+    let m = RE.captures(name)?;
+    let build = m.get(1).is_some_and(|p| p.as_str().eq_ignore_ascii_case("build"));
+    let mut parts = m.get(2).or_else(|| m.get(3))?.as_str().split('.')
+        .map(str::parse).collect::<Result<Vec<_>, _>>().ok()?;
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some((build, parts))
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (ka, va) = version(a)?;
+    let (kb, vb) = version(b)?;
+    (ka == kb).then(|| va.cmp(&vb))
+}
+
 fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
     let re = |p: &str| regex::Regex::new(p).unwrap();
     let heading = plain(&re(r#"(?s)<h[12] class="title game-page__title">(.*?)</h[12]>"#).captures(html)?[1]);
@@ -156,7 +216,16 @@ fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
         let name = label.strip_prefix("Скачать ").unwrap_or(&label).to_string();
         let lower = name.to_lowercase();
         if lower.ends_with(".torrent") {
-            if torrent.is_some() {
+            let release = &name[..name.len() - ".torrent".len()];
+            if torrent.as_ref().is_some_and(|(_, old, _, _)| {
+                match (version(release), version(old)) {
+                    (Some((kind, next)), Some((previous_kind, previous))) => {
+                        kind != previous_kind || next <= previous
+                    }
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            }) {
                 continue;
             }
             // Размер и пометка про встроенный фикс стоят сразу после ссылки.
@@ -170,7 +239,7 @@ fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
                 })
                 .unwrap_or_default();
             let built_in = tail.to_lowercase().contains("встроен") || lower.contains("by pioneer");
-            torrent = Some((id, name.trim_end_matches(".torrent").to_string(), size, built_in));
+            torrent = Some((id, release.to_string(), size, built_in));
         } else if lower.contains("fix") && [".exe", ".zip", ".rar", ".7z"].iter().any(|x| lower.ends_with(x)) {
             addons.push(Addon {
                 title: name,
@@ -204,6 +273,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn versions_and_multiple_links() {
+        assert_eq!(compare_versions("Game v1.0", "Game v1.0.0"), Some(std::cmp::Ordering::Equal));
+        assert_eq!(compare_versions("Game v1.0.1", "Game v1.0"), Some(std::cmp::Ordering::Greater));
+        assert_ne!(release_key("Game v1.10"), release_key("Game v11.0"));
+        assert_eq!(release_key("GAME-v1.10"), release_key("Game v1.10"));
+        assert_eq!(compare_versions("Game build 20", "Game v2"), None);
+        let html = r#"<h2 class="title game-page__title">Game</h2>
+            <a href="/getfile-0">Game.torrent</a></p>
+            <a href="/getfile-1">Game v1.9.torrent</a></p>
+            <a href="/getfile-2">Game v1.10.TORRENT</a> [2 GB]</p>
+            <a href="/getfile-3">Game v1.2.torrent</a></p>"#;
+        let entry = parse_article(html, "test").unwrap();
+        assert_eq!(entry.release, "Game v1.10");
+        assert_eq!(entry.info_hash, "ftp2");
+        assert_eq!(entry.file_size, "2 GB");
+    }
+
+    #[test]
     fn article() {
         let html = r#"<h2 class="title game-page__title">Mayday Airways играть по сети и интернету Онлайн</h2>
             <span>Дата: <b>02.12.2026</b></span>
@@ -232,5 +319,15 @@ mod tests {
             println!("{} | {} | {} | {}", e.release, e.file_size, e.upload_date, e.magnet);
         }
         assert!(list.iter().any(|e| e.title == "Mayday Airways"));
+    }
+
+    /// Версия со страницы игры: cargo test --lib fresh::tests::live_article -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_article() {
+        let url = "https://freetp.org/po-seti/7438-mayday-airways-igra-po-seti-besplatno.html".to_string();
+        let got = articles(vec![(1, url)]).await;
+        let (_, e) = got.first().expect("страница не разобралась");
+        println!("{} | {} | {} | {}", e.release, e.file_size, e.upload_date, e.info_hash);
     }
 }

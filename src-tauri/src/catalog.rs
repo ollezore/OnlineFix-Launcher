@@ -113,14 +113,27 @@ pub struct CatalogEntry {
     pub source: String,
 }
 
-pub async fn load(cache_dir: &Path, source: &str, refresh: bool) -> anyhow::Result<CatalogResp> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fetch {
+    Cached,
+    Refresh,
+    Live,
+}
+
+impl Fetch {
+    pub fn catalog(refresh: bool) -> Self {
+        if refresh { Self::Refresh } else { Self::Cached }
+    }
+}
+
+pub async fn load(cache_dir: &Path, source: &str, mode: Fetch) -> anyhow::Result<CatalogResp> {
     let cache = cache_dir.join(format!("catalog-{source}.json"));
     let fresh_enough = std::fs::metadata(&cache)
         .and_then(|m| m.modified())
         .map(|t| t.elapsed().map(|e| e.as_secs() < 6 * 3600).unwrap_or(false))
         .unwrap_or(false);
 
-    let bytes = if !refresh && fresh_enough {
+    let bytes = if mode == Fetch::Cached && fresh_enough {
         tokio::fs::read(&cache).await?
     } else {
         match download(source_url(source)).await {
@@ -129,6 +142,7 @@ pub async fn load(cache_dir: &Path, source: &str, refresh: bool) -> anyhow::Resu
                 let _ = tokio::fs::write(&cache, &b).await;
                 b
             }
+            Err(e) if mode == Fetch::Live => return Err(e),
             // Нет сети — работаем с кэшем; если кэша нет — пробуем урезанную базу Hydra
             // (те же игры, но без фиксов и ссылок на статьи).
             Err(e) => match tokio::fs::read(&cache).await {
@@ -223,6 +237,9 @@ pub fn parse(bytes: &[u8], source: &str) -> anyhow::Result<Vec<CatalogEntry>> {
 pub async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
     let resp = reqwest::Client::builder()
         .user_agent("OnlineFix-Launcher/0.1")
+        // Без таймаутов зависший сервер держал бы «Загружаю базу…» вечно.
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(180))
         .build()?
         .get(url)
         .send()

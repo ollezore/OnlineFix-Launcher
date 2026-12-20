@@ -13,45 +13,48 @@ const ARCHIVE_EXT: &[&str] = &["zip", "rar", "7z", "iso"];
 /// Пароли, которые обычно ставят на архивы с фиксами.
 const ARCHIVE_PASSWORDS: &[&str] = &["", "online-fix.me", "freetp.org", "freetp"];
 
+/// Служебные exe: имя начинается с этого (или содержит «_» + это).
+/// Только однозначные префиксы — короткие вроде «be_», «7z», «update» прятали
+/// настоящие exe игр (Updraft.exe, 7zombies.exe…), их сравниваем целиком ниже.
 const JUNK_EXE: &[&str] = &[
     "unins",
     "uninstall",
-    "redist",
     "vcredist",
     "vc_redist",
     "dxsetup",
     "dxwebsetup",
-    "directx",
-    "dotnet",
-    "ndp",
+    "dotnetfx",
+    "ndp4",
     "physx",
     "crashhandler",
     "crashreport",
     "unitycrashhandler",
     "ue4prereq",
+    "ue5prereq",
     "prereq",
     "easyanticheat",
     "eac_",
     "battleye",
-    "be_",
+    "beservice",
     "launcherpatcher",
-    "update",
-    "7z",
-    "winrar",
-    "unrar",
     "quicksfv",
     "oalinst",
     "xnafx",
     "cefprocess",
     "crs-",
     "notification_helper",
-    "wine",
-    "rundll",
-    "explorer",
-    "iexplore",
-    "wmplayer",
     "winecfg",
     "regedit",
+    "iexplore",
+    "wmplayer",
+    "winrar",
+    "unrar",
+];
+
+/// Служебные exe, которые узнаём только по полному имени (без .exe).
+const JUNK_EXACT: &[&str] = &[
+    "7z", "7za", "7zz", "7zg", "7zfm", "update", "updater", "wine", "wine64", "rundll32",
+    "explorer", "redist", "directx", "dotnet", "be_launcher", "start_protected_game",
 ];
 
 fn lower_name(p: &Path) -> String {
@@ -68,9 +71,11 @@ fn is_exe(p: &Path) -> bool {
 
 fn is_junk(p: &Path) -> bool {
     let n = lower_name(p);
-    JUNK_EXE
-        .iter()
-        .any(|j| n.starts_with(j) || n.contains(&format!("_{j}")))
+    let stem = n.strip_suffix(".exe").unwrap_or(&n);
+    JUNK_EXACT.contains(&stem)
+        || JUNK_EXE
+            .iter()
+            .any(|j| n.starts_with(j) || n.contains(&format!("_{j}")))
         || p.components().any(|c| {
             let s = c.as_os_str().to_string_lossy().to_lowercase();
             matches!(
@@ -90,11 +95,36 @@ fn is_junk(p: &Path) -> bool {
 /// Ищет установщик (setup.exe и т.п.) в скачанной раздаче: сначала по имени,
 /// затем — любой exe, который по содержимому оказался Inno Setup / NSIS.
 pub fn find_installer(dir: &Path) -> Option<PathBuf> {
+    let files: Vec<(usize, PathBuf)> = WalkDir::new(dir)
+        .max_depth(5)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .map(|e| (e.depth(), e.into_path()))
+        .collect();
+    pick_installer(files)
+}
+
+/// То же, но только среди файлов `only` (раздача после обновления: в папке
+/// могут лежать файлы прошлой версии, их установщик брать нельзя).
+pub fn find_installer_among(root: &Path, only: &[PathBuf]) -> Option<PathBuf> {
+    let files = only
+        .iter()
+        .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let depth = p.strip_prefix(root).ok()?.components().count();
+            (depth <= 5).then(|| (depth, p.clone()))
+        })
+        .collect();
+    pick_installer(files)
+}
+
+fn pick_installer(files: Vec<(usize, PathBuf)>) -> Option<PathBuf> {
     let mut best: Option<(u8, usize, PathBuf)> = None;
     let mut by_signature: Vec<(usize, PathBuf)> = vec![];
-    for e in WalkDir::new(dir).max_depth(5).into_iter().flatten() {
-        let p = e.path();
-        if !e.file_type().is_file() || !is_exe(p) {
+    for (depth, path) in files {
+        let p = path.as_path();
+        if !is_exe(p) {
             continue;
         }
         let n = lower_name(p);
@@ -108,18 +138,18 @@ pub fn find_installer(dir: &Path) -> Option<PathBuf> {
         } else if n.contains("setup") || n.contains("installer") {
             1
         } else {
-            if e.depth() <= 3 && !is_junk(p) {
-                by_signature.push((e.depth(), p.to_path_buf()));
+            if depth <= 3 && !is_junk(p) {
+                by_signature.push((depth, p.to_path_buf()));
             }
             continue;
         };
         if is_junk(p) && score < 3 {
             continue;
         }
-        let depth = e.depth();
         let better = match &best {
             None => true,
-            Some((s, d, _)) => score > *s || (score == *s && depth < *d),
+            // При равенстве — по пути: результат не зависит от порядка обхода папок.
+            Some((s, d, bp)) => score > *s || (score == *s && (depth < *d || (depth == *d && p < bp.as_path()))),
         };
         if better {
             best = Some((score, depth, p.to_path_buf()));
@@ -173,6 +203,20 @@ pub fn looks_like_installer(p: &Path) -> bool {
         return false;
     }
     n.starts_with("setup") || n.starts_with("install") || n.contains("setup") || installer_kind(p).is_some()
+}
+
+#[cfg(test)]
+mod junk_tests {
+    use std::path::Path;
+    #[test]
+    fn junk_names() {
+        for j in ["unins000.exe", "vc_redist.x64.exe", "7z.exe", "UnityCrashHandler64.exe", "BEService.exe", "game/_CommonRedist/x.exe"] {
+            assert!(super::is_junk(Path::new(j)), "{j}");
+        }
+        for g in ["Updraft.exe", "7zombies.exe", "Wineland.exe", "ExplorerOfWorlds.exe", "Bendy.exe", "NDPGame.exe"] {
+            assert!(!super::is_junk(Path::new(g)), "{g}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -397,6 +441,9 @@ pub async fn download_addon(addon: &Addon, dest_dir: &Path) -> anyhow::Result<Pa
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) OnlineFix-Launcher/0.1")
         .cookie_store(true)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        // Общего лимита нет (файл может быть большим), но зависшее соединение обрываем.
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()?;
 
     // Сайт иногда требует сначала открыть страницу getfile (ставит cookie).

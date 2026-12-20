@@ -166,8 +166,72 @@ foreach ($r in $roots) {
     out
 }
 
+/// Pid процессов, чей exe лежит внутри `dir` (Windows). Нужен для игр, которые
+/// перезапускают сами себя: исходный процесс выходит, а игра продолжает работать.
+/// На Linux — пусто (там ждём wineserver через `proton waitforexitandrun`).
+#[cfg(windows)]
+pub fn processes_under(dir: &std::path::Path) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    let want = dir.to_string_lossy().to_lowercase().trim_end_matches('\\').to_string() + "\\";
+    let me = std::process::id();
+    let mut out = vec![];
+    // SAFETY: стандартный обход снимка процессов; все хэндлы закрываются.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            let pid = e.th32ProcessID;
+            if pid != 0 && pid != me {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !h.is_null() {
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+                        if path.starts_with(&want) {
+                            out.push(pid);
+                        }
+                    }
+                    CloseHandle(h);
+                }
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn processes_under(_dir: &std::path::Path) -> Vec<u32> {
+    vec![]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn finds_own_cargo_processes() {
+        // Тест запущен из target\debug\deps — там лежит и наш exe (но себя мы исключаем),
+        // главное — функция отрабатывает без паники и не находит чужое.
+        let exe = std::env::current_exe().unwrap();
+        let none = super::processes_under(&exe.parent().unwrap().join("no-such-dir"));
+        assert!(none.is_empty());
+        let win = super::processes_under(std::path::Path::new(r"C:\Windows\System32"));
+        assert!(!win.is_empty(), "svchost и т.п. должны найтись");
+    }
+
     #[test]
     #[ignore]
     fn uninstall_snapshot() {

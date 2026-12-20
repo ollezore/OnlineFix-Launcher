@@ -130,7 +130,13 @@ const MD3Theme = (() => {
     const root = document.documentElement;
     root.dataset.theme = dark ? "dark" : "light";
     root.style.colorScheme = dark ? "dark" : "light";
-    for (const [k, v] of Object.entries(scheme(seed, dark))) root.style.setProperty(`--md-${k}`, v);
+    const colors = scheme(seed, dark);
+    for (const [k, v] of Object.entries(colors)) root.style.setProperty(`--md-${k}`, v);
+    window.__TAURI__?.core.invoke("sync_titlebar", {
+      background: parseInt(colors["surface-container-low"].slice(1), 16),
+      foreground: parseInt(colors["on-surface"].slice(1), 16),
+      dark,
+    }).catch(err => console.warn("sync_titlebar", err));
     root.style.setProperty("--md-scrim", dark ? "rgba(0,0,0,.55)" : "rgba(0,0,0,.32)");
   }
   media.addEventListener("change", () => get().mode === "system" && apply());
