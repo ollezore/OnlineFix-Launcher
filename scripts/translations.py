@@ -219,6 +219,7 @@ T = [
 ("Розовый", "Pink", "Рожевий", "Rosa", "Różowy", "Rosa"),
 ("О программе", "About", "Про програму", "Über", "O programie", "Acerca de"),
 ("Обновления приходят с GitHub Releases", "Updates come from GitHub Releases", "Оновлення надходять з GitHub Releases", "Updates kommen von GitHub Releases", "Aktualizacje pochodzą z GitHub Releases", "Las actualizaciones llegan desde GitHub Releases"),
+("Для этой сборки скачайте установщик со страницы релизов.", "Download the installer from the releases page for this build.", "Для цієї збірки завантажте інсталятор зі сторінки релізів.", "Lade für diesen Build das Installationsprogramm von der Release-Seite herunter.", "Dla tej kompilacji pobierz instalator ze strony wydań.", "Para esta compilación, descarga el instalador desde la página de versiones."),
 ("Проверить обновления", "Check for updates", "Перевірити оновлення", "Nach Updates suchen", "Sprawdź aktualizacje", "Buscar actualizaciones"),
 ("Исходный код и сообщения об ошибках", "Source code and bug reports", "Вихідний код і повідомлення про помилки", "Quellcode und Fehlermeldungen", "Kod źródłowy i zgłoszenia błędów", "Código fuente e informes de errores"),
 ("Свободное ПО под лицензией GNU GPL v3. Базы игр:", "Free software under the GNU GPL v3. Game catalogs:", "Вільне ПЗ за ліцензією GNU GPL v3. Бази ігор:", "Freie Software unter der GNU GPL v3. Spielkataloge:", "Wolne oprogramowanie na licencji GNU GPL v3. Katalogi gier:", "Software libre bajo la GNU GPL v3. Catálogos de juegos:"),

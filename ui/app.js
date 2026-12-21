@@ -707,7 +707,10 @@ function renderAppUpdate() {
   if (!d || !b) return;
   if (appUpdate) {
     d.textContent = t("Доступна версия {0}", [appUpdate.version + (appUpdate.date ? ` · ${fmtDate(appUpdate.date)}` : "")]);
-    b.lastChild.textContent = t("Обновить");
+    if (appUpdate.requiresInstaller) {
+      d.textContent += ` · ${t("Для этой сборки скачайте установщик со страницы релизов.")}`;
+    }
+    b.lastChild.textContent = t(appUpdate.requiresInstaller ? "Релизы" : "Обновить");
     b.onclick = showAppUpdate;
   } else {
     d.textContent = t("Обновления приходят с GitHub Releases");
@@ -718,6 +721,10 @@ function renderAppUpdate() {
 
 async function showAppUpdate() {
   if (!appUpdate) return;
+  if (appUpdate.requiresInstaller) {
+    await invoke("open_url", { url: `${REPO_URL}/releases/latest` }).catch(fail);
+    return;
+  }
   const ok = await confirmDialog({
     icon: "download",
     title: `OnlineFix-Launcher ${appUpdate.version}`,

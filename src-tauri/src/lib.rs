@@ -638,6 +638,13 @@ struct AppUpdate {
     current: String,
     notes: Option<String>,
     date: Option<String>,
+    requires_installer: bool,
+}
+
+fn launcher_update_requires_installer() -> bool {
+    // A standalone Windows exe has no installer bundle type. Tauri would
+    // fall back to an MSI, which installs a separate copy of the launcher.
+    cfg!(windows) && tauri::utils::platform::bundle_type().is_none()
 }
 
 /// Найденное обновление ждёт, пока пользователь нажмёт «Обновить».
@@ -687,8 +694,11 @@ async fn check_app_update(app: AppHandle) -> CmdResult<Option<AppUpdate>> {
             current: u.current_version.clone(),
             notes: u.body.clone(),
             date: u.date.map(|d| d.date().to_string()),
+            requires_installer: launcher_update_requires_installer(),
         };
-        *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
+        if !info.requires_installer {
+            *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
+        }
         info
     }))
 }
@@ -696,6 +706,9 @@ async fn check_app_update(app: AppHandle) -> CmdResult<Option<AppUpdate>> {
 /// Скачивает, проверяет подпись, ставит обновление и перезапускает лаунчер.
 #[tauri::command]
 async fn install_app_update(app: AppHandle) -> CmdResult<()> {
+    if launcher_update_requires_installer() {
+        return Err("Для этой сборки скачайте установщик со страницы релизов.".into());
+    }
     let u = PENDING_APP_UPDATE
         .lock()
         .unwrap()

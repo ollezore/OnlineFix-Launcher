@@ -204,6 +204,7 @@
  "Розовый": "Pink",
  "О программе": "About",
  "Обновления приходят с GitHub Releases": "Updates come from GitHub Releases",
+ "Для этой сборки скачайте установщик со страницы релизов.": "Download the installer from the releases page for this build.",
  "Проверить обновления": "Check for updates",
  "Исходный код и сообщения об ошибках": "Source code and bug reports",
  "Свободное ПО под лицензией GNU GPL v3. Базы игр:": "Free software under the GNU GPL v3. Game catalogs:",

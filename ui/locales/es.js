@@ -204,6 +204,7 @@
  "Розовый": "Rosa",
  "О программе": "Acerca de",
  "Обновления приходят с GitHub Releases": "Las actualizaciones llegan desde GitHub Releases",
+ "Для этой сборки скачайте установщик со страницы релизов.": "Para esta compilación, descarga el instalador desde la página de versiones.",
  "Проверить обновления": "Buscar actualizaciones",
  "Исходный код и сообщения об ошибках": "Código fuente e informes de errores",
  "Свободное ПО под лицензией GNU GPL v3. Базы игр:": "Software libre bajo la GNU GPL v3. Catálogos de juegos:",
