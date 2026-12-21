@@ -99,8 +99,34 @@ fn program_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The Windows executable includes the official 7-Zip console program and codecs.
+/// Materialize them in the user's cache, verifying the bytes on every app start.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn bundled_seven_zip() -> Option<PathBuf> {
+    use std::io::Write;
+    static PROGRAM: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let dir = dirs::cache_dir()?.join("OnlineFix-Launcher").join("7zip-26.06-x64");
+        std::fs::create_dir_all(&dir).ok()?;
+        for (name, bytes) in [
+            ("7z.exe", &include_bytes!("../vendor/7zip/7z.exe")[..]),
+            ("7z.dll", &include_bytes!("../vendor/7zip/7z.dll")[..]),
+            ("License.txt", &include_bytes!("../vendor/7zip/License.txt")[..]),
+        ] {
+            let path = dir.join(name);
+            if std::fs::read(&path).ok().as_deref() == Some(bytes) { continue; }
+            let mut temp = tempfile::NamedTempFile::new_in(&dir).ok()?;
+            temp.write_all(bytes).ok()?;
+            temp.persist(&path).ok()?;
+        }
+        Some(dir.join("7z.exe"))
+    }).clone()
+}
+
 /// 7-Zip: PATH или стандартные папки установки на Windows.
 pub fn seven_zip() -> Option<PathBuf> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(path) = bundled_seven_zip() { return Some(path); }
     for b in ["7z", "7zz", "7za"] {
         if let Some(p) = which(b) {
             return Some(p);

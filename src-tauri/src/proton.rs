@@ -593,6 +593,70 @@ pub async fn releases(kind: ProtonKind, refresh: bool) -> anyhow::Result<Release
     })
 }
 
+fn unpack_proton_tar(input: impl std::io::Read, dest: &std::path::Path) -> anyhow::Result<()> {
+    use std::path::Component;
+    let mut tar = tar::Archive::new(input);
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.into_owned();
+            if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+                anyhow::bail!("Небезопасный путь в архиве Proton");
+            }
+            let kind = entry.header().entry_type();
+            if kind.is_symlink() || kind.is_hard_link() {
+                let link = entry.link_name()?.ok_or_else(|| anyhow::anyhow!("Пустая ссылка в архиве Proton"))?;
+                let mut depth = if kind.is_symlink() { path.parent().map(|p| p.components().filter(|c| matches!(c, Component::Normal(_))).count()).unwrap_or(0) } else { 0 };
+                for c in link.components() {
+                    match c {
+                        Component::Normal(_) => depth += 1,
+                        Component::CurDir => {},
+                        Component::ParentDir if depth > 0 => depth -= 1,
+                        _ => anyhow::bail!("Небезопасная ссылка в архиве Proton"),
+                    }
+                }
+            } else if !(kind.is_file() || kind.is_dir()) {
+                anyhow::bail!("Специальные файлы в архиве Proton не поддерживаются");
+            }
+            if !entry.unpack_in(dest)? { anyhow::bail!("Небезопасный путь в архиве Proton"); }
+        }
+        Ok(())
+}
+
+/// Resolve link chains after unpacking; no link may leave the installed Proton tree.
+fn validate_proton_tree(root: &std::path::Path) -> anyhow::Result<()> {
+    let root = std::fs::canonicalize(root)?;
+    for entry in walkdir::WalkDir::new(&root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            let resolved = std::fs::canonicalize(entry.path()).map_err(|e|
+                anyhow::anyhow!("Не удалось проверить ссылку {}: {e}", entry.path().display()))?;
+            if !resolved.starts_with(&root) {
+                anyhow::bail!("Ссылка в сборке Proton выходит за её пределы: {}", entry.path().display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract Proton tarballs without allowing archive entries or links to escape the staging directory.
+fn extract_proton_archive(archive: &std::path::Path, dest: &std::path::Path) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    let name = archive.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let program = if name.ends_with(".tar.gz.part") { "gzip" }
+        else if name.ends_with(".tar.xz.part") { "xz" }
+        else if name.ends_with(".tar.zst.part") { "zstd" }
+        else { anyhow::bail!("Неизвестный формат архива Proton"); };
+    let mut child = command(program).arg("-dc").arg("--").arg(archive)
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Не удалось прочитать архив"))?;
+    let result = unpack_proton_tar(stdout, dest);
+    if result.is_err() { let _ = child.kill(); }
+    let status = child.wait()?;
+    result?;
+    if !status.success() { anyhow::bail!("Не удалось распаковать архив Proton"); }
+    Ok(())
+}
+
 /// Скачивает сборку Proton и распаковывает в compatibilitytools.d.
 /// `tag` — конкретная версия (None — последняя). `as_latest` — поставить в папку
 /// «… Latest» (её потом обновляет `update_latest_all`).
@@ -608,6 +672,7 @@ pub async fn install_proton(
     can_replace: impl Fn() -> bool,
 ) -> anyhow::Result<(String, bool)> {
     use futures_util::StreamExt;
+    use sha2::{Digest, Sha256, Sha512};
     use std::sync::atomic::Ordering;
     use tokio::io::AsyncWriteExt;
 
@@ -622,7 +687,38 @@ pub async fn install_proton(
     let arch = host_arch();
     let asset = pick_asset(&rel.assets, |a| a.name.as_str(), kind.v3())
         .ok_or_else(|| anyhow::anyhow!("В релизе {} нет сборки под {arch}", rel.tag_name))?;
+    if asset.name.contains(['/', '\\', ':']) || asset.name == "." || asset.name == ".." {
+        anyhow::bail!("Недопустимое имя файла сборки Proton");
+    }
     let stem = archive_stem(&asset.name).unwrap_or(&asset.name).to_string();
+    // Only accept a checksum belonging to this archive, or a release-wide checksum list.
+    let checksum = rel.assets.iter().find(|a| {
+        let n = a.name.to_ascii_lowercase();
+        n == format!("{}.sha512sum", asset.name.to_ascii_lowercase())
+            || n == format!("{}.sha256sum", asset.name.to_ascii_lowercase())
+            || n == format!("{}.sha512", asset.name.to_ascii_lowercase())
+            || n == format!("{}.sha256", asset.name.to_ascii_lowercase())
+            || n == format!("{}.sha512sum", rel.tag_name.to_ascii_lowercase())
+            || n == "sha512sums" || n == "sha256sums"
+    });
+    let expected = if let Some(sum) = checksum {
+        let response = http()?.get(&sum.browser_download_url).send().await?.error_for_status()?;
+        if response.content_length().is_some_and(|n| n > 1_048_576) { anyhow::bail!("Файл контрольных сумм слишком велик"); }
+        let text = response.text().await?;
+        if text.len() > 1_048_576 { anyhow::bail!("Файл контрольных сумм слишком велик"); }
+        let value = text.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let hash = parts.next()?;
+            let name = parts.next().map(|s| s.trim_start_matches('*'));
+            if name == Some(asset.name.as_str()) || (name.is_none() && sum.name.starts_with(&asset.name)) {
+                Some(hash.to_ascii_lowercase())
+            } else { None }
+        }).ok_or_else(|| anyhow::anyhow!("В файле контрольных сумм нет записи для {}", asset.name))?;
+        if !matches!(value.len(), 64 | 128) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            anyhow::bail!("Неверная контрольная сумма для {}", asset.name);
+        }
+        Some(value)
+    } else { None };
 
     let dir = compat_tools_dir();
     tokio::fs::create_dir_all(&dir).await?;
@@ -646,6 +742,8 @@ pub async fn install_proton(
     let mut file = tokio::fs::File::create(&tmp).await?;
     let mut stream = resp.bytes_stream();
     let (mut done, mut last_pct) = (0u64, 0u64);
+    let mut sha256 = Sha256::new();
+    let mut sha512 = Sha512::new();
     let mut failed: Option<anyhow::Error> = None;
     while let Some(chunk) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
@@ -660,6 +758,8 @@ pub async fn install_proton(
             }
         };
         done += chunk.len() as u64;
+        sha256.update(&chunk);
+        sha512.update(&chunk);
         if let Err(e) = file.write_all(&chunk).await {
             failed = Some(e.into());
             break;
@@ -677,27 +777,32 @@ pub async fn install_proton(
         return Err(e);
     }
 
+    if let Some(expected) = expected {
+        let actual = if expected.len() == 64 { format!("{:x}", sha256.finalize()) } else { format!("{:x}", sha512.finalize()) };
+        if actual != expected {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            anyhow::bail!("Контрольная сумма {title} не совпадает; загрузите файл снова");
+        }
+    }
     status(format!("Распаковываю {title}…"));
     // Распаковываем во временную папку, потом переносим — так не остаётся
     // полураспакованных версий и не смешиваются файлы старой и новой.
-    let work = dir.join(format!(".ofl-extract-{}", stem));
-    let _ = tokio::fs::remove_dir_all(&work).await;
-    tokio::fs::create_dir_all(&work).await?;
-    // GNU tar сам определяет gzip/xz/zstd по содержимому.
-    let mut tar = command("tar");
-    tar.arg("-xf").arg(&tmp).arg("-C").arg(&work);
-    // Распаковка 500+ МБ идёт десятки секунд — не держим поток async-рантайма.
-    let ok = tokio::task::spawn_blocking(move || tar.status().map(|s| s.success()).unwrap_or(false))
-        .await
-        .unwrap_or(false);
+    let stage = tempfile::Builder::new().prefix(".ofl-extract-").tempdir_in(&dir)?;
+    let work = stage.path().to_path_buf();
+    let archive_path = tmp.clone();
+    let work_path = work.clone();
+    let extraction = tokio::task::spawn_blocking(move || extract_proton_archive(&archive_path, &work_path)).await;
     let _ = tokio::fs::remove_file(&tmp).await;
     let top = std::fs::read_dir(&work)
         .ok()
-        .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.join("proton").is_file()));
+        .and_then(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).find(|p| p.join("proton").is_file()));
+    let ok = matches!(extraction, Ok(Ok(())));
     let Some(top) = top.filter(|_| ok) else {
         let _ = tokio::fs::remove_dir_all(&work).await;
         anyhow::bail!("Не удалось распаковать архив {title} (нужен tar с поддержкой xz)");
     };
+    let checked_top = top.clone();
+    tokio::task::spawn_blocking(move || validate_proton_tree(&checked_top)).await??;
     let target = if as_latest {
         latest_dir(kind)
     } else {
@@ -1287,5 +1392,31 @@ mod tests {
         assert_eq!(natural_cmp("GE-Proton9-27", "GE-Proton10-1"), Less);
         assert_eq!(natural_cmp("Proton 9.0", "Proton 10.0"), Less);
         assert_eq!(natural_cmp("GE-Proton10-25", "GE-Proton10-25"), Equal);
+    }
+}
+
+#[cfg(test)]
+mod safe_tar_tests {
+    use super::*;
+    fn archive(link: Option<&str>) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4); h.set_mode(0o644); h.set_cksum();
+        builder.append_data(&mut h, "Proton/proton", &b"safe"[..]).unwrap();
+        if let Some(target) = link {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink); h.set_size(0); h.set_mode(0o777);
+            h.set_link_name(target).unwrap(); h.set_cksum();
+            builder.append_data(&mut h, "Proton/link", std::io::empty()).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+    #[test]
+    fn extracts_regular_tar_and_rejects_escape_link() {
+        let dir = tempfile::tempdir().unwrap();
+        unpack_proton_tar(&archive(None)[..], dir.path()).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("Proton/proton")).unwrap(), b"safe");
+        let dir2 = tempfile::tempdir().unwrap();
+        assert!(unpack_proton_tar(&archive(Some("../../outside"))[..], dir2.path()).is_err());
     }
 }

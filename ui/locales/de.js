@@ -1,6 +1,12 @@
 // Сгенерировано из scripts/translations.py — правьте там.
 // SPDX-License-Identifier: GPL-3.0-or-later
 (window.LINFIX_LOCALES = window.LINFIX_LOCALES || {}).de = {
+ "Загрузка обновления…": "Update wird heruntergeladen…",
+ "Проверка обновления…": "Update wird überprüft…",
+ "Установка обновления…": "Update wird installiert…",
+ "Переместите AppImage в папку, куда у вас есть право записи, запустите его оттуда и повторите обновление.": "Verschiebe das AppImage in einen Ordner mit Schreibzugriff, starte es dort und versuche das Update erneut.",
+ "Обновите установленный Flatpak или скачайте новый пакет со страницы релизов.": "Aktualisiere deine Flatpak-Installation oder lade das neue Paket von der Release-Seite herunter.",
+ "Для этой установки Linux скачайте пакет вашего дистрибутива со страницы релизов.": "Lade für diese Linux-Installation das Paket für deine Distribution von der Release-Seite herunter.",
  "Каталог": "Katalog",
  "Библиотека": "Bibliothek",
  "Загрузки": "Downloads",

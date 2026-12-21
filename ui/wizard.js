@@ -80,9 +80,8 @@ const Wizard = (() => {
     }
     html += sys.archiver
       ? item("ok", "Архиватор", esc(sys.archiver))
-      : item("err", "Архиватор не найден", win ? "Установите 7-Zip или WinRAR — нужен для фиксов и архивов." : "Нужен 7z для фиксов и архивов.", win ? "" : cmdBox(pkgHint("7z")));
-    if (!win && !sys.unrar)
-      html += item("opt", "unrar (по желанию)", "Некоторые фиксы и раздачи в RAR — 7z не всегда их открывает.", cmdBox(pkgHint("unrar")));
+      : item("err", "Архиватор не найден", win ? "Встроенный архиватор недоступен. Проверьте права доступа к папке кэша или установите 7-Zip." : "Нужен 7z для фиксов и архивов.", win ? "" : cmdBox(pkgHint("7z")));
+
     html += `</div><button class="btn text has-icon" id="wz-recheck">${icon("refresh")}Проверить снова</button>`;
     return html;
   }

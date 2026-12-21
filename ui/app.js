@@ -46,7 +46,7 @@ function coverHTML(title, tag = "", article = "") {
   const h = hue(title);
   const initials = title.replace(/[^\p{L}\p{N} ]/gu, "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "?";
   const cached = coverCache.get(title);
-  const img = cached ? `<img src="${esc(cached)}" alt="" onerror="this.remove()">` : "";
+  const img = cached ? `<img src="${esc(cached)}" alt="">` : "";
   return `<div class="cover" data-title="${esc(title)}" data-article="${esc(article || "")}" style="background: linear-gradient(135deg, hsl(${h} 45% 38%), hsl(${(h + 50) % 360} 55% 22%))">${esc(initials)}${img}${tag}</div>`;
 }
 
@@ -190,7 +190,20 @@ function snack(msg, action, onAction) {
   clearTimeout(snackTimer);
   snackTimer = setTimeout(() => el.classList.remove("show"), action ? 8000 : 4000);
 }
-const fail = (e) => snack(String(e));
+const fail = (e) => {
+  const message = String(e);
+  snack(message, "Подробнее", () => openDialog(`
+    <h2 class="headline-s">Не удалось выполнить действие</h2>
+    <pre class="error-detail">${esc(message)}</pre>
+    <div class="dlg-actions"><button class="btn text" data-close>Закрыть</button>
+      <button class="btn tonal" id="copy-error">Скопировать ошибку</button></div>`, (dlg) => {
+    $("#copy-error", dlg).onclick = async () => {
+      try { await navigator.clipboard.writeText(message); snack("Ошибка скопирована"); }
+      catch { snack("Не удалось скопировать: выделите текст ошибки вручную"); }
+    };
+  }));
+  clearTimeout(snackTimer); // Ошибка остаётся до следующего уведомления.
+};
 
 function openDialog(html, onMount) {
   const dlg = $("#dialog");
@@ -479,6 +492,7 @@ function openCatalogGame(g) {
         </div>
         <button class="btn outlined" id="dlg-browse">Обзор</button>
       </div>
+      <div class="body-s muted" id="dlg-space">Проверяю свободное место…</div>
       ${linux ? `<div class="body-s muted">Внутри будет создана папка игры: раздача и установленная игра.</div>
       <div class="title-s">Куда положить префикс Proton</div>
       <div class="field-row">
@@ -500,7 +514,19 @@ function openCatalogGame(g) {
     </div>`;
   openDialog(html, (dlg) => {
     observeCovers(dlg);
-    $$("input[name=ver]", dlg).forEach((r) => (r.onchange = () => (sel = +r.value)));
+    const showSpace = async () => {
+      const box = $("#dlg-space", dlg), path = $("#dlg-dir", dlg).value.trim();
+      if (!path) { box.textContent = "Укажите папку для проверки свободного места."; return; }
+      try {
+        const info = await invoke("dir_info", { path });
+        const size = sizeBytes(g.versions[sel].fileSize);
+        box.textContent = `Загрузка: ${g.versions[sel].fileSize || "размер неизвестен"} · Свободно: ${info.freeBytes == null ? "неизвестно" : fmtBytes(info.freeBytes)}. Для распаковки и установки может потребоваться дополнительное место.`;
+        if (size && info.freeBytes != null && info.freeBytes < size) box.textContent += " Недостаточно места для загрузки.";
+      } catch { box.textContent = "Не удалось проверить свободное место."; }
+    };
+    $$("input[name=ver]", dlg).forEach((r) => (r.onchange = () => { sel = +r.value; showSpace(); }));
+    $("#dlg-dir", dlg).onchange = showSpace;
+    showSpace();
     // Страница в Steam: id берём из уже найденной обложки, иначе ищем в магазине.
     $("#dlg-steam", dlg).onclick = async (e) => {
       const b = e.currentTarget;
@@ -517,7 +543,7 @@ function openCatalogGame(g) {
     $("#dlg-browse", dlg).onclick = async () => {
       if (!T) return;
       const d = await T.dialog.open({ directory: true, defaultPath: $("#dlg-dir", dlg).value || state.settings?.gamesDir });
-      if (d) $("#dlg-dir", dlg).value = d;
+      if (d) { $("#dlg-dir", dlg).value = d; showSpace(); }
     };
     const pb = $("#dlg-prefix-browse", dlg);
     if (pb) pb.onclick = async () => {
@@ -530,6 +556,11 @@ function openCatalogGame(g) {
       try {
         const dir = $("#dlg-dir", dlg).value.trim() || null;
         const prefixDir = linux ? ($("#dlg-prefix", dlg).value.trim() || null) : null;
+        if (dir || state.settings?.gamesDir) {
+          const info = await invoke("dir_info", { path: dir || state.settings.gamesDir });
+          const required = sizeBytes(entry.fileSize);
+          if (required && info.freeBytes != null && info.freeBytes < required) throw new Error("Недостаточно свободного места для загрузки. Выберите другой диск.");
+        }
         await invoke("add_game", { entry, dir, prefixDir });
         if (linux && $("#dlg-remember", dlg).checked)
           await saveSettings({ gamesDir: dir || state.settings.gamesDir, prefixesDir: prefixDir });
@@ -637,7 +668,7 @@ function renderLibrary() {
   if (!state.library.length) {
     list.innerHTML = `<div class="empty">${icon("games")}<span class="title-l">Библиотека пуста</span>
       <span class="body-m">Найдите игру в каталоге и нажмите «Скачать»</span>
-      <button class="btn tonal" onclick="go('catalog')">Открыть каталог</button></div>`;
+      <button class="btn tonal" data-empty-catalog>Открыть каталог</button></div>`;
     return;
   }
   const games = [...state.library].sort((a, b) => (b.lastPlayed || b.addedAt) - (a.lastPlayed || a.addedAt));
@@ -687,8 +718,10 @@ function renderLibrary() {
 // ───────────── Обновление самого лаунчера ─────────────
 
 let appUpdate = null;
+let appUpdateProgress = null;
 
 async function checkAppUpdate(manual = false) {
+  if (appUpdateProgress) return;
   const btn = $("#app-update-check");
   if (manual && btn) btn.disabled = true;
   try {
@@ -707,10 +740,10 @@ function renderAppUpdate() {
   if (!d || !b) return;
   if (appUpdate) {
     d.textContent = t("Доступна версия {0}", [appUpdate.version + (appUpdate.date ? ` · ${fmtDate(appUpdate.date)}` : "")]);
-    if (appUpdate.requiresInstaller) {
-      d.textContent += ` · ${t("Для этой сборки скачайте установщик со страницы релизов.")}`;
+    if (appUpdate.manualInstallReason) {
+      d.textContent += ` · ${t(appUpdate.manualInstallReason)}`;
     }
-    b.lastChild.textContent = t(appUpdate.requiresInstaller ? "Релизы" : "Обновить");
+    b.lastChild.textContent = t(appUpdate.manualInstallReason ? "Релизы" : "Обновить");
     b.onclick = showAppUpdate;
   } else {
     d.textContent = t("Обновления приходят с GitHub Releases");
@@ -720,9 +753,15 @@ function renderAppUpdate() {
 }
 
 async function showAppUpdate() {
-  if (!appUpdate) return;
-  if (appUpdate.requiresInstaller) {
-    await invoke("open_url", { url: `${REPO_URL}/releases/latest` }).catch(fail);
+  if (!appUpdate || appUpdateProgress) return;
+  if (appUpdate.manualInstallReason) {
+    const openReleases = await confirmDialog({
+      icon: "download",
+      title: `OnlineFix-Launcher ${appUpdate.version}`,
+      text: esc(t(appUpdate.manualInstallReason)),
+      ok: "Релизы",
+    });
+    if (openReleases) await invoke("open_url", { url: `${REPO_URL}/releases/latest` }).catch(fail);
     return;
   }
   const ok = await confirmDialog({
@@ -733,9 +772,16 @@ async function showAppUpdate() {
       После установки лаунчер перезапустится. Загрузки игр продолжатся сами.`,
     ok: "Обновить и перезапустить",
   });
-  if (!ok) return;
-  snack("Скачиваю обновление OnlineFix-Launcher…");
-  try { await invoke("install_app_update"); } catch (e) { snack(String(e), "Релизы", () => invoke("open_url", { url: `${REPO_URL}/releases` })); }
+  if (!ok || appUpdateProgress) return;
+  appUpdateProgress = { stage: "downloading", progressBytes: 0, totalBytes: null };
+  updateDownloadsBadge();
+  go("downloads");
+  try { await invoke("install_app_update"); } catch (e) {
+    appUpdateProgress = null;
+    updateDownloadsBadge();
+    if (state.view === "downloads") renderDownloads();
+    snack(t(String(e)), "Релизы", () => invoke("open_url", { url: `${REPO_URL}/releases` }));
+  }
 }
 
 // ───────────── Обновления ─────────────
@@ -911,6 +957,11 @@ async function playGame(g) {
 }
 
 async function installGame(g) {
+  const info = await invoke("dir_info", { path: g.dir });
+  if (info.freeBytes != null) {
+    const proceed = await confirmDialog({ title: "Место для установки", text: `Свободно: ${esc(fmtBytes(info.freeBytes))}. Для распаковки и установки может понадобиться дополнительное место.`, ok: "Продолжить" });
+    if (!proceed) return;
+  }
   snack("Готовлю установку…");
   const kind = await invoke("install_game", { id: g.id });
   if (kind === "installer") {
@@ -1021,8 +1072,8 @@ async function removeGame(g) {
   openDialog(`
     <span class="dlg-icon">${icon("delete")}</span>
     <h2 class="headline-s" style="text-align:center">Удалить «${esc(g.title)}»?</h2>
-    <label class="radio-item sl" style="margin:0 -24px"><input type="checkbox" id="rm-files" checked style="accent-color:var(--md-primary);width:18px;height:18px"/>
-      <div class="grow"><div class="body-l">Удалить файлы с диска</div><div class="body-s muted">${esc(g.dir)} — раздача, префикс и сохранения</div></div></label>
+    <label class="radio-item sl" style="margin:0 -24px"><input type="checkbox" id="rm-files" style="accent-color:var(--md-primary);width:18px;height:18px"/>
+      <div class="grow"><div class="body-l">Удалить файлы с диска</div><div class="body-s muted">${esc(g.dir)} — раздача, префикс и сохранения. Сохраните резервную копию перед удалением.</div></div></label>
     <div class="dlg-actions"><button class="btn text" data-close>Отмена</button><button class="btn error" id="rm-ok">Удалить</button></div>`, (dlg) => {
     $("#rm-ok", dlg).onclick = async () => {
       const deleteFiles = $("#rm-files", dlg).checked;
@@ -1089,8 +1140,7 @@ async function pollDownloads() {
     }
     state.downloads = Object.fromEntries(list.map((d) => [d.id, d]));
     const active = list.length;
-    $("#dl-badge").textContent = active;
-    $("#dl-badge").classList.toggle("hidden", !active);
+    updateDownloadsBadge();
     if (state.view === "downloads") renderDownloads();
     if (state.view === "library" && active) {
       // Обновляем только прогресс, не перерисовывая всё.
@@ -1105,14 +1155,36 @@ async function pollDownloads() {
   } catch { /* сессия ещё стартует */ }
 }
 
+function updateDownloadsBadge() {
+  const active = Object.keys(state.downloads).length + (appUpdateProgress ? 1 : 0);
+  $("#dl-badge").textContent = active;
+  $("#dl-badge").classList.toggle("hidden", !active);
+}
+
+function appUpdateRow() {
+  const d = appUpdateProgress;
+  const known = d.totalBytes > 0;
+  const pct = known ? Math.min(100, d.progressBytes / d.totalBytes * 100) : 0;
+  const stage = d.stage === "verifying" ? t("Проверка обновления…")
+    : d.stage === "installing" ? t("Установка обновления…") : t("Загрузка обновления…");
+  const size = known ? t("{0} из {1}", [fmtBytes(d.progressBytes), fmtBytes(d.totalBytes)])
+    : d.stage === "downloading" ? fmtBytes(d.progressBytes) : "";
+  return { id: "__app_update__", html: `<div class="list-item" data-id="__app_update__">
+    <div class="lead">${icon("download")}</div><div class="grow">
+    <div class="title-m">OnlineFix-Launcher</div>
+    <div class="progress ${known ? "" : "indet"}"><i style="width:${pct}%"></i></div>
+    <div class="body-s muted">${stage}${size ? ` · ${size}` : ""}</div></div>
+    <span class="label-l">${known ? pct.toFixed(1) + "%" : ""}</span></div>` };
+}
+
 function renderDownloads() {
   const box = $("#downloads-list");
   const games = state.library.filter((g) => g.status === "downloading");
-  if (!games.length) {
+  if (!games.length && !appUpdateProgress) {
     box.innerHTML = `<div class="empty">${icon("download")}<span class="title-l">Нет активных загрузок</span></div>`;
     return;
   }
-  const rows = games.map((g) => downloadRow(g));
+  const rows = [...(appUpdateProgress ? [appUpdateRow()] : []), ...games.map((g) => downloadRow(g))];
   // Опрос идёт раз в секунду. Если пересоздавать весь список, клик, попавший
   // между нажатием и отпусканием кнопки, теряется — поэтому правим строки на месте.
   const list = $(".list", box);
@@ -1130,7 +1202,10 @@ function renderDownloads() {
       $(".body-s", el).innerHTML = $(".body-s", fresh).innerHTML;
       $(".label-l", el).textContent = $(".label-l", fresh).textContent;
       $(".title-m", el).textContent = $(".title-m", fresh).textContent;
-      const btn = $('[data-dl]:not([data-dl="remove"])', el), nbtn = $('[data-dl]:not([data-dl="remove"])', fresh);
+      if (r.id === "__app_update__") return;
+      $('[data-dl="error"]', el).className = $('[data-dl="error"]', fresh).className;
+      const btn = $('[data-dl]:not([data-dl="remove"]):not([data-dl="folder"]):not([data-dl="error"])', el), nbtn = $('[data-dl]:not([data-dl="remove"]):not([data-dl="folder"]):not([data-dl="error"])', fresh);
+      btn.title = nbtn.title;
       if (btn.dataset.dl !== nbtn.dataset.dl) {
         btn.dataset.dl = nbtn.dataset.dl;
         btn.title = nbtn.title;
@@ -1166,6 +1241,8 @@ function downloadRow(g) {
       </div>
       <span class="label-l">${init || failed ? "" : pct.toFixed(1) + "%"}</span>
       <button class="icon-btn sl" data-dl="${paused || failed ? "resume" : "pause"}" title="${failed ? "Повторить" : paused ? "Продолжить" : "Пауза"}">${icon(paused || failed ? "play" : "pause")}</button>
+      <button class="icon-btn sl ${g.lastError || d?.error ? "" : "hidden"}" data-dl="error" title="Подробнее об ошибке">${icon("error")}</button>
+      <button class="icon-btn sl" data-dl="folder" title="Открыть папку игры">${icon("folder")}</button>
       <button class="icon-btn sl" data-dl="remove" title="Отменить">${icon("close")}</button>
     </div>` };
   }
@@ -1216,7 +1293,7 @@ async function renderSettings() {
             sys.protons ? "Версии из Steam и compatibilitytools.d" : "Не найден — можно скачать GE-Proton автоматически",
             sys.protons ? "" : `<button class="btn tonal" id="sys-ge-proton">Скачать GE-Proton</button>`)) +
       row(!!sys.archiver, "Архиватор", sys.archiver ? esc(sys.archiver)
-        : win ? "Не найден — установите 7-Zip или WinRAR (нужен для фиксов)" : "Установите p7zip (7z) — нужен для фиксов") +
+        : win ? "Архиватор недоступен — проверьте права доступа к папке кэша или установите 7-Zip" : "Установите p7zip (7z) — нужен для фиксов") +
       "";
     const ge = $("#sys-ge-proton");
     if (ge) ge.onclick = async () => {
@@ -1398,6 +1475,9 @@ function renderThemeSettings() {
 // ───────────── Инициализация ─────────────
 
 function bind() {
+  document.addEventListener("error", (e) => {
+    if (e.target instanceof HTMLImageElement && e.target.closest(".cover")) e.target.remove();
+  }, true);
   $$(".rail-item").forEach((b) => (b.onclick = () => go(b.dataset.view)));
 
   let timer;
@@ -1433,6 +1513,7 @@ function bind() {
   }, { root: $("#catalog-content"), rootMargin: "600px" }).observe($("#catalog-sentinel"));
 
   $("#library-list").onclick = (e) => {
+    if (e.target.closest("[data-empty-catalog]")) return go("catalog");
     const b = e.target.closest("[data-act]");
     const item = e.target.closest(".lib-item");
     if (b && item) { e.preventDefault(); e.stopPropagation(); onLibraryAction(item.dataset.id, b.dataset.act, b); }
@@ -1448,6 +1529,12 @@ function bind() {
     if (!b || !item) return;
     const id = item.dataset.id;
     try {
+      if (b.dataset.dl === "error") {
+        const message = state.downloads[id]?.error || state.library.find((g) => g.id === id)?.lastError;
+        if (message) fail(message);
+        return;
+      }
+      if (b.dataset.dl === "folder") return await invoke("open_dir", { id, which: "root" });
       if (b.dataset.dl === "pause") await invoke("pause_download", { id });
       if (b.dataset.dl === "resume") await invoke("resume_download", { id });
       if (b.dataset.dl === "remove") {
@@ -1483,7 +1570,11 @@ function bind() {
   $$("[data-url]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); invoke("open_url", { url: a.dataset.url }).catch(fail); }));
 
   listen("library-changed", () => refreshLibrary());
-  listen("app-update-progress", (e) => snack(`Обновление OnlineFix-Launcher: ${e.payload}%`));
+  listen("app-update-progress", (e) => {
+    if (!appUpdateProgress) return;
+    appUpdateProgress = e.payload;
+    if (state.view === "downloads") renderDownloads();
+  });
   $("#open-repo").onclick = () => invoke("open_url", { url: REPO_URL }).catch(fail);
   renderAppUpdate();
   listen("toast", (e) => snack(e.payload));

@@ -594,3 +594,6 @@ dialog::backdrop { background: var(--md-scrim); }
 .btn.pm-remove { color: var(--md-error); }
 .dlg-actions .grow { flex: 1; }
 dialog:has(.pm-chips) { max-width: 760px; }
+
+.error-detail { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 40vh; overflow: auto; }
+.advanced-settings > summary { cursor: pointer; padding: 16px; }

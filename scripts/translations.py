@@ -9,6 +9,12 @@
 LANGS = ["en", "uk", "de", "pl", "es"]
 
 T = [
+("Загрузка обновления…", "Downloading update…", "Завантаження оновлення…", "Update wird heruntergeladen…", "Pobieranie aktualizacji…", "Descargando actualización…"),
+("Проверка обновления…", "Verifying update…", "Перевірка оновлення…", "Update wird überprüft…", "Sprawdzanie aktualizacji…", "Verificando actualización…"),
+("Установка обновления…", "Installing update…", "Встановлення оновлення…", "Update wird installiert…", "Instalowanie aktualizacji…", "Instalando actualización…"),
+("Переместите AppImage в папку, куда у вас есть право записи, запустите его оттуда и повторите обновление.", "Move the AppImage to a folder you can write to, launch it from there, and retry the update.", "Перемістіть AppImage до папки, до якої маєте право запису, запустіть його звідти й повторіть оновлення.", "Verschiebe das AppImage in einen Ordner mit Schreibzugriff, starte es dort und versuche das Update erneut.", "Przenieś AppImage do folderu z prawem zapisu, uruchom go stamtąd i ponów aktualizację.", "Mueve el AppImage a una carpeta con permiso de escritura, ejecútalo desde allí y vuelve a intentar la actualización."),
+("Обновите установленный Flatpak или скачайте новый пакет со страницы релизов.", "Update your Flatpak installation or download the new package from the releases page.", "Оновіть встановлений Flatpak або завантажте новий пакунок зі сторінки релізів.", "Aktualisiere deine Flatpak-Installation oder lade das neue Paket von der Release-Seite herunter.", "Zaktualizuj zainstalowany Flatpak lub pobierz nowy pakiet ze strony wydań.", "Actualiza la instalación de Flatpak o descarga el paquete nuevo desde la página de versiones."),
+("Для этой установки Linux скачайте пакет вашего дистрибутива со страницы релизов.", "For this Linux installation, download the package for your distribution from the releases page.", "Для цієї інсталяції Linux завантажте пакунок для вашого дистрибутива зі сторінки релізів.", "Lade für diese Linux-Installation das Paket für deine Distribution von der Release-Seite herunter.", "Dla tej instalacji Linuksa pobierz pakiet dla swojej dystrybucji ze strony wydań.", "Para esta instalación de Linux, descarga el paquete de tu distribución desde la página de versiones."),
 # ── Навигация, каталог ──
 ("Каталог", "Catalog", "Каталог", "Katalog", "Katalog", "Catálogo"),
 ("Библиотека", "Library", "Бібліотека", "Bibliothek", "Biblioteka", "Biblioteca"),

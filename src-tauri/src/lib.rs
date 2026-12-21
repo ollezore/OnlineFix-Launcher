@@ -638,13 +638,46 @@ struct AppUpdate {
     current: String,
     notes: Option<String>,
     date: Option<String>,
-    requires_installer: bool,
+    manual_install_reason: Option<&'static str>,
 }
 
-fn launcher_update_requires_installer() -> bool {
-    // A standalone Windows exe has no installer bundle type. Tauri would
-    // fall back to an MSI, which installs a separate copy of the launcher.
-    cfg!(windows) && tauri::utils::platform::bundle_type().is_none()
+#[cfg(target_os = "linux")]
+const APPIMAGE_UPDATE_ACCESS: &str = "Переместите AppImage в папку, куда у вас есть право записи, запустите его оттуда и повторите обновление.";
+
+fn launcher_manual_update_reason(app: &AppHandle) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        use tauri::utils::{config::BundleType, platform::bundle_type};
+
+        if Path::new("/.flatpak-info").is_file() {
+            return Some(
+                "Обновите установленный Flatpak или скачайте новый пакет со страницы релизов.",
+            );
+        }
+        let env = app.env();
+        if let Some(appimage) = env.appimage.as_deref() {
+            // Tauri replaces the AppImage by renaming it. This needs write
+            // access to the directory, even if the AppImage itself is writable.
+            let writable = Path::new(appimage)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .is_some_and(|dir| tempfile::tempdir_in(dir).is_ok());
+            return (!writable).then_some(APPIMAGE_UPDATE_ACCESS);
+        }
+        if !matches!(bundle_type(), Some(BundleType::Deb | BundleType::Rpm)) {
+            // For .pacman and other unbundled builds the updater would try
+            // to replace the installed executable with an AppImage.
+            return Some(
+                "Для этой установки Linux скачайте пакет вашего дистрибутива со страницы релизов.",
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app;
+
+    // A standalone Windows exe would fall back to an MSI and install a separate copy.
+    (cfg!(windows) && tauri::utils::platform::bundle_type().is_none())
+        .then_some("Для этой сборки скачайте установщик со страницы релизов.")
 }
 
 #[cfg(windows)]
@@ -678,7 +711,8 @@ fn msi_update_keeps_the_current_install_directory() {
 }
 
 /// Найденное обновление ждёт, пока пользователь нажмёт «Обновить».
-static PENDING_APP_UPDATE: std::sync::Mutex<Option<tauri_plugin_updater::Update>> = std::sync::Mutex::new(None);
+static PENDING_APP_UPDATE: std::sync::Mutex<Option<tauri_plugin_updater::Update>> =
+    std::sync::Mutex::new(None);
 
 #[tauri::command]
 fn sync_titlebar(window: tauri::WebviewWindow, background: u32, foreground: u32, dark: bool) {
@@ -698,7 +732,9 @@ fn sync_titlebar(window: tauri::WebviewWindow, background: u32, foreground: u32,
             // Старые версии Windows могут не поддерживать отдельные атрибуты.
             unsafe {
                 DwmSetWindowAttribute(
-                    hwnd.0, attribute as u32, std::ptr::from_ref(&value).cast(),
+                    hwnd.0,
+                    attribute as u32,
+                    std::ptr::from_ref(&value).cast(),
                     std::mem::size_of_val(&value) as u32,
                 );
             }
@@ -719,64 +755,116 @@ async fn check_app_update(app: AppHandle) -> CmdResult<Option<AppUpdate>> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater_builder();
     #[cfg(windows)]
-    let updater = if tauri::utils::platform::bundle_type()
-        == Some(tauri::utils::config::BundleType::Msi)
-    {
-        // The MSI also searches the registry for a previous installation.
-        // Pass the running installation's folder explicitly for in-app updates.
-        let exe = std::env::current_exe().map_err(err)?;
-        let directory = exe.parent().ok_or("Не удалось определить папку лаунчера")?;
-        updater.installer_arg(msi_install_dir_arg(directory))
-    } else {
-        updater
-    };
-    let upd = updater.build().map_err(err)?.check().await.map_err(err)?;
-    Ok(upd.map(|u| {
-        let info = AppUpdate {
-            version: u.version.clone(),
-            current: u.current_version.clone(),
-            notes: u.body.clone(),
-            date: u.date.map(|d| d.date().to_string()),
-            requires_installer: launcher_update_requires_installer(),
+    let updater =
+        if tauri::utils::platform::bundle_type() == Some(tauri::utils::config::BundleType::Msi) {
+            // The MSI also searches the registry for a previous installation.
+            // Pass the running installation's folder explicitly for in-app updates.
+            let exe = std::env::current_exe().map_err(err)?;
+            let directory = exe.parent().ok_or("Не удалось определить папку лаунчера")?;
+            updater.installer_arg(msi_install_dir_arg(directory))
+        } else {
+            updater
         };
-        if !info.requires_installer {
-            *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
-        }
-        info
-    }))
+    let upd = updater.build().map_err(err)?.check().await.map_err(err)?;
+    let info = upd.as_ref().map(|u| AppUpdate {
+        version: u.version.clone(),
+        current: u.current_version.clone(),
+        notes: u.body.clone(),
+        date: u.date.map(|d| d.date().to_string()),
+        manual_install_reason: launcher_manual_update_reason(&app),
+    });
+    *PENDING_APP_UPDATE.lock().unwrap() = upd.filter(|_| {
+        info.as_ref()
+            .is_some_and(|info| info.manual_install_reason.is_none())
+    });
+    Ok(info)
 }
 
 /// Скачивает, проверяет подпись, ставит обновление и перезапускает лаунчер.
 #[tauri::command]
 async fn install_app_update(app: AppHandle) -> CmdResult<()> {
-    if launcher_update_requires_installer() {
-        return Err("Для этой сборки скачайте установщик со страницы релизов.".into());
+    if let Some(reason) = launcher_manual_update_reason(&app) {
+        return Err(reason.into());
     }
     let u = PENDING_APP_UPDATE
         .lock()
         .unwrap()
         .take()
         .ok_or("Сначала проверьте обновления")?;
-    let app2 = app.clone();
-    let (mut got, mut last) = (0u64, 0u64);
-    let res = u.download_and_install(
-        move |chunk, total| {
-            got += chunk as u64;
-            if let Some(t) = total.filter(|t| *t > 0) {
-                let pct = got * 100 / t;
-                if pct >= last + 10 {
-                    last = pct;
-                    let _ = app2.emit("app-update-progress", pct);
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Progress {
+        stage: &'static str,
+        progress_bytes: u64,
+        total_bytes: Option<u64>,
+    }
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    let got = AtomicU64::new(0);
+    let verifying = AtomicBool::new(false);
+    let mut last_progress: Option<std::time::Instant> = None;
+    let downloaded = u
+        .download(
+            |chunk, total| {
+                let progress_bytes = got.fetch_add(chunk as u64, Relaxed) + chunk as u64;
+                let now = std::time::Instant::now();
+                if last_progress.is_none_or(|last| (now - last).as_millis() >= 150) {
+                    last_progress = Some(now);
+                    let _ = app.emit(
+                        "app-update-progress",
+                        Progress {
+                            stage: "downloading",
+                            progress_bytes,
+                            total_bytes: total,
+                        },
+                    );
                 }
-            }
+            },
+            || {
+                verifying.store(true, Relaxed);
+                let progress_bytes = got.load(Relaxed);
+                let _ = app.emit(
+                    "app-update-progress",
+                    Progress {
+                        stage: "verifying",
+                        progress_bytes,
+                        total_bytes: Some(progress_bytes),
+                    },
+                );
+            },
+        )
+        .await;
+    let bytes = match downloaded {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
+            return Err(if verifying.load(Relaxed) {
+                format!("Не удалось проверить обновление: {e}")
+            } else {
+                format!("Не удалось скачать обновление: {e}")
+            });
+        }
+    };
+    let _ = app.emit(
+        "app-update-progress",
+        Progress {
+            stage: "installing",
+            progress_bytes: bytes.len() as u64,
+            total_bytes: Some(bytes.len() as u64),
         },
-        || {},
-    )
-    .await;
-    if let Err(e) = res {
-        // Оставляем найденное обновление: «Обновить» можно нажать ещё раз.
+    );
+    if let Err(e) = u.install(&bytes) {
         *PENDING_APP_UPDATE.lock().unwrap() = Some(u);
-        return Err(format!("Не удалось обновить: {e}. Скачайте новую версию со страницы релизов."));
+        #[cfg(target_os = "linux")]
+        if app.env().appimage.is_some()
+            && matches!(
+                &e,
+                tauri_plugin_updater::Error::Io(io)
+                    if matches!(io.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+            )
+        {
+            return Err(APPIMAGE_UPDATE_ACCESS.into());
+        }
+        return Err(format!("Не удалось установить обновление: {e}"));
     }
     app.restart()
 }
@@ -1173,8 +1261,6 @@ async fn remove_game(
     if pid.is_some() {
         kill_game_processes(&game);
     }
-    state.games.lock().retain(|g| g.id != id);
-    state.save_games();
     let games_dir = state.settings.lock().games_dir.clone();
     // Удаляем только папку, созданную лаунчером: внутри папки игр или названную по id игры.
     let ours = game.dir.starts_with(&games_dir)
@@ -1182,8 +1268,9 @@ async fn remove_game(
             .dir
             .file_name()
             .is_some_and(|n| n.to_string_lossy() == game.id);
-    if delete_files && ours && game.dir.exists() {
-        tokio::fs::remove_dir_all(&game.dir).await.map_err(err)?;
+    if delete_files && game.dir.exists() {
+        if !ours { return Err("Папка игры находится вне управляемой области; удалите её вручную".into()); }
+        tokio::fs::remove_dir_all(&game.dir).await.map_err(|e| format!("Не удалось удалить папку игры {}: {e}", game.dir.display()))?;
     }
     // Префикс, вынесенный из папки игры (см. add_game): удаляем только папку этой игры.
     if let Some(p) = game.prefix_dir.as_ref().filter(|p| {
@@ -1191,9 +1278,11 @@ async fn remove_game(
             || p.file_name().is_some_and(|n| n.to_string_lossy() == game.id)
     }) {
         if delete_files && p.exists() {
-            let _ = tokio::fs::remove_dir_all(p).await;
+            tokio::fs::remove_dir_all(p).await.map_err(|e| format!("Не удалось удалить префикс {}: {e}", p.display()))?;
         }
     }
+    state.games.lock().retain(|g| g.id != id);
+    state.save_games();
     notify(&app);
     Ok(())
 }
@@ -2348,7 +2437,6 @@ async fn system_status() -> SystemStatus {
         ge_proton: proton::list_protons().iter().any(|p| p.name.to_lowercase().contains("ge-proton")),
         cpu_v3: proton::cpu_x86_64_v3(),
         archiver: sys::seven_zip()
-            .or_else(sys::winrar)
             .map(|p| p.to_string_lossy().to_string()),
         unrar: sys::which("unrar").is_some(),
         steam_flatpak: proton::steam_root()
@@ -2461,6 +2549,37 @@ fn start_steam() -> CmdResult<()> {
 }
 
 // ───────────────────────── Точка входа ─────────────────────────
+
+fn trusted_command_origin(label: &str, url: &tauri::Url) -> bool {
+    label == "main" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+        && ((url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+            || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")))
+}
+
+#[cfg(test)]
+#[test]
+fn command_origin_requires_local_main_window() {
+    let check = |label: &str, url: &str| trusted_command_origin(label, &url.parse().unwrap());
+    assert!(check("main", "http://tauri.localhost/"));
+    assert!(check("main", "tauri://localhost/index.html"));
+    assert!(!check("wv-1", "http://tauri.localhost/"));
+    assert!(!check("main", "https://tauri.localhost.evil.example/"));
+    assert!(!check("main", "http://tauri.localhost:8080/"));
+    assert!(!check("main", "https://example.com/"));
+}
+
+fn restrict_commands<F>(handler: F) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static
+where F: Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let webview = invoke.message.webview_ref();
+        let trusted = webview.url().ok().is_some_and(|url| trusted_command_origin(webview.label(), &url));
+        if !trusted {
+            invoke.resolver.reject("Команды доступны только главному окну приложения");
+            return true;
+        }
+        handler(invoke)
+    }
+}
 
 pub fn run() {
     tauri::Builder::default()
@@ -2582,7 +2701,7 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(restrict_commands(tauri::generate_handler![
             get_catalog,
             fresh_catalog,
             popular,
@@ -2621,7 +2740,7 @@ pub fn run() {
             proton_releases,
             cancel_proton,
             remove_proton,
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("error while running OnlineFix-Launcher");
 }

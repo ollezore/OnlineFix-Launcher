@@ -349,83 +349,90 @@ pub fn find_game_exes(
         .collect()
 }
 
-/// Распаковывает архив через 7-Zip, WinRAR (Windows) или unrar/unzip, перебирая пароли.
-pub fn extract(archive: &Path, dest: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dest)?;
-    let ext = archive
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let mut last_err = String::from("не найден архиватор (установите 7-Zip или WinRAR)");
+/// Reject absolute paths, parent components, drive prefixes and alternate streams on every OS.
+fn safe_archive_path(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['/', '\\']) && !name.contains(':')
+        && !name.chars().any(char::is_control)
+        && name.split(['/', '\\']).all(|part| !part.is_empty() && part != "." && part != "..")
+}
 
-    if let Some(bin) = crate::sys::seven_zip() {
-        for pw in ARCHIVE_PASSWORDS {
-            let o = command(&bin)
-                .arg("x")
-                .arg("-y")
-                .arg(format!("-p{pw}"))
-                .arg(format!("-o{}", dest.display()))
-                .arg(archive)
-                .output()?;
-            if o.status.success() {
-                return Ok(());
+fn validate_7z_listing(list: &str) -> anyhow::Result<()> {
+    let mut paths = 0usize;
+    for line in list.lines() {
+        if let Some(path) = line.strip_prefix("Path = ") {
+            paths += 1;
+            if !safe_archive_path(path) { anyhow::bail!("Небезопасный путь в архиве: {path:?}"); }
+        } else if let Some((key, value)) = line.split_once(" = ") {
+            if matches!(key, "Symbolic Link" | "Hard Link" | "Copy Link") && !value.trim().is_empty() {
+                anyhow::bail!("Ссылки в архиве не поддерживаются");
             }
-            last_err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if key == "Alternate Stream" && value.trim() == "+" {
+                anyhow::bail!("Альтернативные потоки в архиве не поддерживаются");
+            }
+            if key == "Attributes" && value.split_whitespace().any(|s| s.len() >= 10 && matches!(s.as_bytes()[0], b'l' | b'b' | b'c' | b'p' | b's')) {
+                anyhow::bail!("Ссылки и специальные файлы в архиве не поддерживаются");
+            }
+        } else if !line.is_empty() && !line.contains(" = ") {
+            anyhow::bail!("Не удалось безопасно прочитать список файлов архива");
         }
     }
-    if let Some(bin) = crate::sys::winrar() {
-        // WinRAR.exe x -ibck (без окна) -y -o+ -p<пароль> архив папка\
-        let mut target = dest.as_os_str().to_owned();
-        target.push("\\");
-        for pw in ARCHIVE_PASSWORDS {
-            let pw_arg = if pw.is_empty() {
-                "-p-".to_string()
-            } else {
-                format!("-p{pw}")
-            };
-            let st = command(&bin)
-                .args(["x", "-ibck", "-y", "-o+", &pw_arg])
-                .arg(archive)
-                .arg(&target)
-                .status()?;
-            if st.success() {
-                return Ok(());
+    if paths == 0 { anyhow::bail!("Архив пуст или его содержимое нельзя проверить"); }
+    Ok(())
+}
+
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() { return true; }
+    #[cfg(windows)]
+    { use std::os::windows::fs::MetadataExt; if meta.file_attributes() & 0x400 != 0 { return true; } }
+    false
+}
+
+/// Copy only ordinary files into a destination without traversing existing links.
+fn merge_checked(src: &Path, dst: &Path) -> anyhow::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    if is_link(&std::fs::symlink_metadata(dst)?) { anyhow::bail!("Папка назначения является ссылкой"); }
+    let mut count = 0;
+    for item in WalkDir::new(src).min_depth(1).follow_links(false) {
+        let item = item?;
+        let meta = std::fs::symlink_metadata(item.path())?;
+        if is_link(&meta) || !(meta.is_dir() || meta.is_file()) { anyhow::bail!("Архив содержит ссылку или специальный файл"); }
+        let rel = item.path().strip_prefix(src)?;
+        let name = rel.to_str().ok_or_else(|| anyhow::anyhow!("Имя файла не является UTF-8"))?;
+        if !safe_archive_path(name) { anyhow::bail!("Небезопасное имя файла: {name:?}"); }
+        let mut target = dst.to_path_buf();
+        for component in rel.components() {
+            target.push(component);
+            if let Ok(existing) = std::fs::symlink_metadata(&target) {
+                if is_link(&existing) { anyhow::bail!("Путь назначения содержит ссылку: {}", target.display()); }
             }
-            last_err = format!("WinRAR вернул код {}", st.code().unwrap_or(-1));
+        }
+        if meta.is_dir() { std::fs::create_dir_all(&target)?; }
+        else {
+            if let Some(parent) = target.parent() { std::fs::create_dir_all(parent)?; }
+            std::fs::copy(item.path(), &target)?;
+            count += 1;
         }
     }
-    if ext == "rar" {
-        for pw in ARCHIVE_PASSWORDS {
-            let pw_arg = if pw.is_empty() {
-                "-p-".to_string()
-            } else {
-                format!("-p{pw}")
-            };
-            if let Ok(o) = command("unrar")
-                .args(["x", "-o+", &pw_arg])
-                .arg(archive)
-                .arg(format!("{}/", dest.display()))
-                .output()
-            {
-                if o.status.success() {
-                    return Ok(());
-                }
-                last_err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            }
-        }
-    }
-    if ext == "zip" {
-        if let Ok(o) = command("unzip")
-            .args(["-o", "-q"])
-            .arg(archive)
-            .arg("-d")
-            .arg(dest)
-            .output()
-        {
-            if o.status.success() {
-                return Ok(());
-            }
-        }
+    Ok(count)
+}
+
+/// Inspect 7-Zip technical metadata before extracting into an isolated temporary directory.
+pub fn extract(archive: &Path, dest: &Path) -> anyhow::Result<()> {
+    let bin = crate::sys::seven_zip().ok_or_else(|| anyhow::anyhow!("Для безопасной распаковки установите 7-Zip (7z или 7zz)"))?;
+    let mut last_err = String::new();
+    for pw in ARCHIVE_PASSWORDS {
+        let listing = command(&bin).args(["l", "-slt", "-ba", "-sccUTF-8"])
+            .arg(format!("-p{pw}")).arg("--").arg(archive).stdin(std::process::Stdio::null()).output()?;
+        if !listing.status.success() { last_err = String::from_utf8_lossy(&listing.stderr).trim().to_string(); continue; }
+        let listing = std::str::from_utf8(&listing.stdout)?;
+        validate_7z_listing(listing)?;
+        let work = tempfile::Builder::new().prefix("ofl-extract-").tempdir()?;
+        let out = command(&bin).args(["x", "-y", "-sccUTF-8"])
+            .arg(format!("-p{pw}")).arg(format!("-o{}", work.path().display()))
+            .arg("--").arg(archive).stdin(std::process::Stdio::null()).output()?;
+        if !out.status.success() { last_err = String::from_utf8_lossy(&out.stderr).trim().to_string(); continue; }
+        merge_checked(work.path(), dest)?;
+        return Ok(());
     }
     anyhow::bail!("Не удалось распаковать {}: {last_err}", archive.display())
 }
@@ -498,7 +505,7 @@ pub fn copy_over(src: &Path, dst: &Path) -> anyhow::Result<usize> {
     loop {
         let entries: Vec<_> = std::fs::read_dir(&root)?.flatten().collect();
         if entries.len() == 1
-            && entries[0].path().is_dir()
+            && entries[0].file_type()?.is_dir()
             && !dst.join(entries[0].file_name()).exists()
         {
             root = entries[0].path();
@@ -506,21 +513,7 @@ pub fn copy_over(src: &Path, dst: &Path) -> anyhow::Result<usize> {
             break;
         }
     }
-    let mut n = 0;
-    for e in WalkDir::new(&root).min_depth(1).into_iter().flatten() {
-        let rel = e.path().strip_prefix(&root)?;
-        let target = dst.join(rel);
-        if e.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else {
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::copy(e.path(), &target)?;
-            n += 1;
-        }
-    }
-    Ok(n)
+    merge_checked(&root, dst)
 }
 
 pub fn sanitize(s: &str) -> String {
@@ -567,4 +560,57 @@ pub fn fix_present(dir: &Path) -> bool {
                     "user_steam_id.txt" | "steam_emu.ini" | "smartsteamemu.ini" | "steam_interfaces.txt"
                 )
         })
+}
+
+#[cfg(test)]
+mod archive_security_tests {
+    use super::*;
+    #[test]
+    fn rejects_unsafe_archive_names_and_links() {
+        for name in ["../outside", "/absolute", "C:\\temp\\file", "dir/../../escape", "file:stream", "dir\\..\\escape"] {
+            assert!(!safe_archive_path(name), "{name}");
+        }
+        assert!(safe_archive_path("game/data/file.dll"));
+        assert!(validate_7z_listing("Path = game/file.dll\nSize = 5\nAttributes = A -rw-r--r--\nSymbolic Link = \nHard Link = \nCopy Link = \n").is_ok());
+        assert!(validate_7z_listing("Path = ../escape\nSize = 5\n").is_err());
+        assert!(validate_7z_listing("Path = link\nSymbolic Link = ../../outside\n").is_err());
+        assert!(validate_7z_listing("Path = link\nAttributes = A lrwxrwxrwx\n").is_err());
+    }
+    #[test]
+    fn merges_regular_files() {
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join("source");
+        let dst = work.path().join("destination");
+        std::fs::create_dir_all(src.join("data")).unwrap();
+        std::fs::write(src.join("data/game.txt"), b"safe").unwrap();
+        assert_eq!(merge_checked(&src, &dst).unwrap(), 1);
+        assert_eq!(std::fs::read(dst.join("data/game.txt")).unwrap(), b"safe");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn winrar_archive_unpacks_with_bundled_archiver() {
+        let Some(rar) = crate::sys::winrar().and_then(|p| p.parent().map(|p| p.join("Rar.exe"))).filter(|p| p.is_file()) else { return };
+        let work = tempfile::tempdir().unwrap();
+        let source = work.path().join("sample.txt");
+        std::fs::write(&source, b"rar-ok").unwrap();
+        let archive = work.path().join("sample.rar");
+        let status = command(rar).args(["a", "-idq", "-ep"]).arg(&archive).arg(&source).status().unwrap();
+        assert!(status.success());
+        let dest = work.path().join("out");
+        extract(&archive, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("sample.txt")).unwrap(), b"rar-ok");
+    }
+    #[test]
+    fn real_7z_roundtrip_when_available() {
+        let Some(bin) = crate::sys::seven_zip() else { return };
+        let work = tempfile::tempdir().unwrap();
+        let file = work.path().join("hello.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let archive = work.path().join("test.7z");
+        let status = command(bin).arg("a").arg(&archive).arg(&file).status().unwrap();
+        assert!(status.success());
+        let dest = work.path().join("out");
+        extract(&archive, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("hello.txt")).unwrap(), b"hello");
+    }
 }

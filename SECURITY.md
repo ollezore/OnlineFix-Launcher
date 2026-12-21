@@ -6,8 +6,8 @@ Security fixes are released only for the current release line. Before submitting
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x (latest release) | :white_check_mark: |
-| < 0.3.0 | :x: |
+| 0.4.x (current release line) | :white_check_mark: |
+| < 0.4.0 | :x: |
 
 ## Reporting a Vulnerability
 
