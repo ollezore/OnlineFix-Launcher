@@ -647,6 +647,36 @@ fn launcher_update_requires_installer() -> bool {
     cfg!(windows) && tauri::utils::platform::bundle_type().is_none()
 }
 
+#[cfg(windows)]
+fn msi_install_dir_arg(directory: &Path) -> std::ffi::OsString {
+    let mut arg = std::ffi::OsString::from("INSTALLDIR=\"");
+    arg.push(directory);
+    // Preserve the trailing backslash when the executable lives at a drive root.
+    if directory.as_os_str().as_encoded_bytes().ends_with(b"\\") {
+        arg.push("\\");
+    }
+    arg.push("\"");
+    arg
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn msi_update_keeps_the_current_install_directory() {
+    for (dir, arg) in [
+        (
+            r"D:\ProgramsAI\OnlineFix-Launcher",
+            r#"INSTALLDIR="D:\ProgramsAI\OnlineFix-Launcher""#,
+        ),
+        (
+            r"C:\Program Files\OnlineFix-Launcher",
+            r#"INSTALLDIR="C:\Program Files\OnlineFix-Launcher""#,
+        ),
+        (r"D:\", r#"INSTALLDIR="D:\\""#),
+    ] {
+        assert_eq!(msi_install_dir_arg(Path::new(dir)), arg);
+    }
+}
+
 /// Найденное обновление ждёт, пока пользователь нажмёт «Обновить».
 static PENDING_APP_UPDATE: std::sync::Mutex<Option<tauri_plugin_updater::Update>> = std::sync::Mutex::new(None);
 
@@ -687,7 +717,20 @@ fn app_version(app: AppHandle) -> String {
 #[tauri::command]
 async fn check_app_update(app: AppHandle) -> CmdResult<Option<AppUpdate>> {
     use tauri_plugin_updater::UpdaterExt;
-    let upd = app.updater().map_err(err)?.check().await.map_err(err)?;
+    let updater = app.updater_builder();
+    #[cfg(windows)]
+    let updater = if tauri::utils::platform::bundle_type()
+        == Some(tauri::utils::config::BundleType::Msi)
+    {
+        // The MSI also searches the registry for a previous installation.
+        // Pass the running installation's folder explicitly for in-app updates.
+        let exe = std::env::current_exe().map_err(err)?;
+        let directory = exe.parent().ok_or("Не удалось определить папку лаунчера")?;
+        updater.installer_arg(msi_install_dir_arg(directory))
+    } else {
+        updater
+    };
+    let upd = updater.build().map_err(err)?.check().await.map_err(err)?;
     Ok(upd.map(|u| {
         let info = AppUpdate {
             version: u.version.clone(),
