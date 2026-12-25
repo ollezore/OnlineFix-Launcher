@@ -26,6 +26,13 @@ pub struct CatalogResp {
     pub origin: String,
     /// Дата самой свежей раздачи в базе.
     pub newest: String,
+    /// Время сохранения локальной копии в секундах с начала эпохи Unix.
+    pub cached_at: Option<u64>,
+}
+
+pub fn cache_timestamp(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok()?.modified().ok()?
+        .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 pub fn source_url(source: &str) -> &'static str {
@@ -126,6 +133,22 @@ impl Fetch {
     }
 }
 
+fn freetp_entries(bytes: &[u8]) -> anyhow::Result<Vec<CatalogEntry>> {
+    let entries = parse(bytes, "freetp")?;
+    anyhow::ensure!(!entries.is_empty(), "Каталог пуст");
+    Ok(entries)
+}
+
+fn cache_freetp(cache: &Path, bytes: &[u8]) -> anyhow::Result<Vec<CatalogEntry>> {
+    let entries = freetp_entries(bytes)?;
+    if let Some(parent) = cache.parent() {
+        if std::fs::create_dir_all(parent).is_ok() {
+            let _ = save_cache(cache, bytes);
+        }
+    }
+    Ok(entries)
+}
+
 pub async fn load(cache_dir: &Path, source: &str, mode: Fetch) -> anyhow::Result<CatalogResp> {
     let cache = cache_dir.join(format!("catalog-{source}.json"));
     let fresh_enough = std::fs::metadata(&cache)
@@ -133,34 +156,38 @@ pub async fn load(cache_dir: &Path, source: &str, mode: Fetch) -> anyhow::Result
         .map(|t| t.elapsed().map(|e| e.as_secs() < 6 * 3600).unwrap_or(false))
         .unwrap_or(false);
 
-    let bytes = if mode == Fetch::Cached && fresh_enough {
-        tokio::fs::read(&cache).await?
-    } else {
-        match download(source_url(source)).await {
-            Ok(b) => {
-                let _ = tokio::fs::create_dir_all(cache_dir).await;
-                let _ = tokio::fs::write(&cache, &b).await;
-                b
-            }
-            Err(e) if mode == Fetch::Live => return Err(e),
-            // Нет сети — работаем с кэшем; если кэша нет — пробуем урезанную базу Hydra
-            // (те же игры, но без фиксов и ссылок на статьи).
-            Err(e) => match tokio::fs::read(&cache).await {
-                Ok(b) => b,
-                Err(_) if source != "hydra" => download(SOURCE_HYDRA)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("Не удалось скачать каталог: {e}"))?,
-                Err(_) => anyhow::bail!("Не удалось скачать каталог: {e}"),
-            },
-        }
+    let response = |entries: Vec<CatalogEntry>, origin: &str, cached_at: Option<u64>| CatalogResp {
+        newest: newest(&entries), entries, origin: origin.to_owned(), cached_at,
     };
+    let cached = || {
+        let entries = freetp_entries(&std::fs::read(&cache).ok()?).ok()?;
+        Some(response(entries, "FreeTP", cache_timestamp(&cache)))
+    };
+    if mode == Fetch::Cached && fresh_enough {
+        if let Some(resp) = cached() { return Ok(resp); }
+    }
+    let result = download(source_url(source)).await.and_then(|b| {
+        Ok(response(cache_freetp(&cache, &b)?, "GitLab · BadKiko/freetp-hydra-link", None))
+    });
+    match result {
+        Ok(resp) => Ok(resp),
+        Err(e) if mode == Fetch::Live => Err(e),
+        Err(e) => {
+            if let Some(resp) = cached() { return Ok(resp); }
+            if source == "hydra" { return Err(e); }
+            let data = download(SOURCE_HYDRA).await?;
+            Ok(response(freetp_entries(&data)?, "GitLab · Hydra", None))
+        }
+    }
+}
 
-    let entries = parse(&bytes, "freetp")?;
-    Ok(CatalogResp {
-        newest: newest(&entries),
-        origin: "GitLab · BadKiko/freetp-hydra-link".into(),
-        entries,
-    })
+pub fn save_cache(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 pub fn newest(entries: &[CatalogEntry]) -> String {
@@ -175,13 +202,13 @@ pub fn newest(entries: &[CatalogEntry]) -> String {
 /// Онлайн-фикс раздачи называют «Game Name 1.5.3151.0» / «Game Build 01102024» —
 /// версию убираем из названия, оставляя её в имени релиза.
 pub fn clean_title(title: &str) -> String {
-    let re = regex::Regex::new(
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(
         r"(?i)\s+(v?\d+(\.\d+)+[\w.\-]*|build[\s.]*\d+[\w.\-]*|b\d{3,}|\d{8,}|\(build[^)]*\)|rev\.?\s*\d+)\s*$",
     )
-    .unwrap();
+    .unwrap());
     let mut t = title.trim().to_string();
     loop {
-        let n = re.replace(&t, "").trim().to_string();
+        let n = RE.replace(&t, "").trim().to_string();
         if n == t || n.is_empty() {
             break;
         }
@@ -311,6 +338,21 @@ fn base32_to_hex(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_responses_preserve_the_last_catalog() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = tmp.path().join("catalog.json");
+        let good = br#"{"downloads":[{"title":"Demo","uris":["magnet:?xt=urn:btih:IN3KNR7DPZ33UFMN4OTEOL7HCAY3P2KM"]}]}"#;
+        assert_eq!(cache_freetp(&cache, good)?.len(), 1);
+        let saved = cache_timestamp(&cache).unwrap();
+        for bad in ["<html>", "{", "{}", r#"{"downloads":[{"title":"Demo"}]}"#] {
+            assert!(cache_freetp(&cache, bad.as_bytes()).is_err());
+            assert_eq!(std::fs::read(&cache)?, good);
+            assert_eq!(cache_timestamp(&cache), Some(saved));
+        }
+        Ok(())
+    }
 
     #[test]
     fn base32_hash() {

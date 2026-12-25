@@ -194,7 +194,19 @@ fn version(name: &str) -> Option<(bool, Vec<u64>)> {
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let (ka, va) = version(a)?;
     let (kb, vb) = version(b)?;
-    (ka == kb).then(|| va.cmp(&vb))
+    if ka != kb { return None; }
+    let order = va.cmp(&vb);
+    if order.is_eq() && !ka {
+        static BUILD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+            regex::Regex::new(r"(?i)\bbuild[ ._-]*(\d+)\b").unwrap());
+        let build = |s: &str| BUILD.captures(s)?.get(1)?.as_str().parse::<u64>().ok();
+        match (build(a), build(b)) {
+            (Some(x), Some(y)) => return Some(x.cmp(&y)),
+            (None, None) => (),
+            _ => return None,
+        }
+    }
+    Some(order)
 }
 
 fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
@@ -218,12 +230,9 @@ fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
         if lower.ends_with(".torrent") {
             let release = &name[..name.len() - ".torrent".len()];
             if torrent.as_ref().is_some_and(|(_, old, _, _)| {
-                match (version(release), version(old)) {
-                    (Some((kind, next)), Some((previous_kind, previous))) => {
-                        kind != previous_kind || next <= previous
-                    }
-                    (Some(_), None) => false,
-                    (None, _) => true,
+                match compare_versions(release, old) {
+                    Some(order) => !order.is_gt(),
+                    None => version(release).is_none() || version(old).is_some(),
                 }
             }) {
                 continue;
@@ -271,6 +280,15 @@ fn parse_article(html: &str, url: &str) -> Option<CatalogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_breaks_version_tie() {
+        assert_eq!(compare_versions("Sample v1.2 Build 111", "Sample v1.2 Build 112"), Some(std::cmp::Ordering::Less));
+        let html = r#"<h2 class="title game-page__title">Sample</h2>
+            <a href="/getfile-1">Sample v1.2 Build 111.torrent</a></p>
+            <a href="/getfile-2">Sample v1.2 Build 112.torrent</a></p>"#;
+        assert_eq!(parse_article(html, "test").unwrap().info_hash, "ftp2");
+    }
 
     #[test]
     fn versions_and_multiple_links() {

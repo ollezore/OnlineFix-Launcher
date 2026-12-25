@@ -29,6 +29,8 @@ const state = {
   popular: null,    // Map: id статьи FreeTP → место в рейтинге посещаемости
   query: "",
   library: [],
+  libraryQuery: "",
+  libraryFilter: "all",
   downloads: {},
   running: new Set(),
   settings: null,
@@ -101,6 +103,11 @@ function applyCover(title) {
     img.src = url;
   });
 }
+function gameCount(n) {
+  const form = new Intl.PluralRules(I18N.locale).select(n);
+  return t(form === "one" ? "{0} игра" : form === "few" ? "{0} игры" : "{0} игр", [n]);
+}
+
 function fmtBytes(b) {
   if (!b) return `0 ${t("Б")}`;
   const u = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
@@ -191,7 +198,7 @@ function snack(msg, action, onAction) {
   snackTimer = setTimeout(() => el.classList.remove("show"), action ? 8000 : 4000);
 }
 const fail = (e) => {
-  const message = String(e);
+  const message = t(e instanceof Error ? e.message : String(e));
   snack(message, "Подробнее", () => openDialog(`
     <h2 class="headline-s">Не удалось выполнить действие</h2>
     <pre class="error-detail">${esc(message)}</pre>
@@ -228,7 +235,7 @@ function confirmDialog({ icon: ic = "warning", title, text, ok = "OK", cancel = 
         <button class="btn ${danger ? "error" : "filled"}" data-r="1">${esc(ok)}</button>
       </div>`, (dlg) => {
       $$("[data-r]", dlg).forEach((b) => (b.onclick = () => { dlg.close(); resolve(b.dataset.r === "1"); }));
-      dlg.onclose = () => resolve(false);
+      dlg.onclose = () => resolve(null);
     });
   });
 }
@@ -322,11 +329,15 @@ function groupCatalog(entries) {
   });
 }
 
+const catalogRequests = new Map();
 async function fetchCatalog(cat, refresh) {
+  const request = Symbol(cat);
+  catalogRequests.set(cat, request);
   const resp = await invoke("get_catalog", { refresh, catalog: cat });
-  setCatalog(cat, resp.entries, { origin: resp.origin, newest: resp.newest });
+  if (catalogRequests.get(cat) !== request) return null;
+  setCatalog(cat, resp.entries, { origin: resp.origin, newest: resp.newest, cachedAt: resp.cachedAt });
   // Новинки с сайта догружаются в фоне: первый раз это около минуты.
-  if (cat === "freetp") addFresh(resp, refresh);
+  if (cat === "freetp") addFresh(resp, refresh, request);
   return state.catalogs[cat];
 }
 
@@ -337,12 +348,12 @@ function setCatalog(cat, entries, meta) {
   if (badge) badge.textContent = state.catalogs[cat].length;
 }
 
-async function addFresh(resp, refresh) {
+async function addFresh(resp, refresh, request) {
   try {
     const extra = await invoke("fresh_catalog", { refresh });
-    if (!extra?.length) return;
+    if (!extra?.length || catalogRequests.get("freetp") !== request) return;
     const newest = extra.reduce((m, e) => (e.uploadDate > m ? e.uploadDate : m), resp.newest);
-    setCatalog("freetp", [...resp.entries, ...extra], { origin: `${resp.origin} + freetp.org`, newest });
+    setCatalog("freetp", [...resp.entries, ...extra], { origin: `${resp.origin} + freetp.org`, newest, cachedAt: resp.cachedAt });
     if (state.cat !== "freetp") return;
     state.catalog = state.catalogs.freetp;
     renderTabs();
@@ -353,7 +364,10 @@ async function addFresh(resp, refresh) {
   }
 }
 
+let activeCatalogLoad = 0;
 async function loadCatalog(refresh = false) {
+  const generation = ++activeCatalogLoad;
+  state.catalogError = null;
   const cat = state.cat;
   renderTabs();
   $("#catalog-grid").innerHTML = "";
@@ -363,7 +377,7 @@ async function loadCatalog(refresh = false) {
   }
   try {
     const list = refresh || !state.catalogs[cat] ? await fetchCatalog(cat, refresh) : state.catalogs[cat];
-    if (cat !== state.cat) return; // пока грузили, переключили вкладку
+    if (!list || generation !== activeCatalogLoad || cat !== state.cat) return;
     state.catalog = list;
     renderTabs();
     rankCatalog();
@@ -372,9 +386,12 @@ async function loadCatalog(refresh = false) {
     // Для «популярных» в Online-Fix нужен рейтинг FreeTP (сопоставляем по названию).
     if (cat === "onlinefix" && !state.catalogs.freetp) fetchCatalog("freetp", false).then(() => { rankCatalog(); applyFilter(); }).catch(() => {});
   } catch (e) {
-    if (cat === state.cat) $("#catalog-grid").innerHTML = `<div class="empty" style="grid-column:1/-1">${icon("error")}<span class="body-l">${esc(e)}</span></div>`;
+    if (cat === state.cat && generation === activeCatalogLoad) {
+      state.catalogError = String(e);
+      applyFilter();
+    }
   } finally {
-    if (cat === state.cat) $("#catalog-loading").classList.add("hidden");
+    if (cat === state.cat && generation === activeCatalogLoad) $("#catalog-loading").classList.add("hidden");
   }
 }
 
@@ -388,14 +405,20 @@ function renderTabs() {
   $$(".freetp-only").forEach((c) => c.classList.toggle("hidden", cat !== "freetp"));
   $("#search").placeholder = t(CATALOGS[cat].search);
   const m = state.catMeta[cat];
-  $("#catalog-meta").innerHTML = m
-    ? `${icon("info")}<span>База ${esc(CATALOGS[cat].name)}: ${esc(m.origin)} · последняя раздача ${fmtDate(m.newest)}</span>`
+  const cached = m?.cachedAt
+    ? " · " + t("Из кэша от {0}", [new Date(m.cachedAt * 1000).toLocaleString(I18N.locale)])
     : "";
+  const detail = m && t("База {0}: {1} · последняя раздача {2}", [CATALOGS[cat].name, m.origin, fmtDate(m.newest)]);
+  $("#catalog-meta").innerHTML = m ? icon("info") + "<span>" + esc(detail + cached) + "</span>" : "";
 }
 
 function switchCatalog(cat) {
   if (cat === state.cat) return;
   state.cat = cat;
+  state.catalog = state.catalogs[cat] || [];
+  state.filtered = [];
+  state.shown = 0;
+  $("#catalog-count").textContent = "";
   localStorage.setItem("catalogTab", cat);
   if (cat !== "freetp" && (state.filter === "ready" || state.filter === "addon")) {
     state.filter = "all";
@@ -406,6 +429,10 @@ function switchCatalog(cat) {
 }
 
 function applyFilter() {
+  if (state.catalogError && !state.catalog.length) {
+    $("#catalog-grid").innerHTML = `<div class="empty" style="grid-column:1/-1"><span class="body-l">${esc(state.catalogError)}</span><button class="btn tonal" data-retry>Повторить</button></div>`;
+    return;
+  }
   const q = state.query.trim().toLowerCase();
   const monthAgo = new Date(Date.now() - 45 * 864e5).toISOString();
   let list = state.catalog.filter((g) => {
@@ -429,7 +456,7 @@ function applyFilter() {
   state.filtered = list;
   state.shown = 0;
   $("#catalog-grid").innerHTML = "";
-  $("#catalog-count").textContent = t("{0} игр", [list.length]);
+  $("#catalog-count").textContent = gameCount(list.length);
   if (!list.length && state.catalog.length) {
     $("#catalog-grid").innerHTML = `<div class="empty" style="grid-column:1/-1">${icon("search")}<span class="body-l">Ничего не найдено</span></div>`;
   }
@@ -473,7 +500,7 @@ function openCatalogGame(g) {
         : g.latest.installKind === 1
         ? "Фикс для онлайна скачается отдельно и установится автоматически после выбора exe."
         : g.latest.installKind === 2 ? "Онлайн-фикс уже вшит в раздачу." : "Обычная раздача FreeTP."}
-        Игра ставится в отдельный префикс Proton и запускается через Spacewar (480) в Steam.</div>
+        ${linux ? "Игра ставится в отдельный префикс Proton и запускается через Spacewar (480) в Steam." : ""}</div>
       <div class="title-s">Раздача</div>
       <div class="radio-list">
         ${g.versions.map((v, i) => `
@@ -485,6 +512,8 @@ function openCatalogGame(g) {
             </div>
           </label>`).join("")}
       </div>
+      <label class="download-only"><input type="checkbox" id="dlg-only"/> Только скачать</label>
+      <div class="body-s muted">Без автоматической установки и фиксов. Файлы останутся в папке игры.</div>
       <div class="title-s">Куда установить</div>
       <div class="field-row">
         <div class="field">
@@ -514,15 +543,19 @@ function openCatalogGame(g) {
     </div>`;
   openDialog(html, (dlg) => {
     observeCovers(dlg);
+    let spaceRequest = 0;
     const showSpace = async () => {
+      const request = ++spaceRequest;
       const box = $("#dlg-space", dlg), path = $("#dlg-dir", dlg).value.trim();
       if (!path) { box.textContent = "Укажите папку для проверки свободного места."; return; }
       try {
         const info = await invoke("dir_info", { path });
+        if (request !== spaceRequest) return;
         const size = sizeBytes(g.versions[sel].fileSize);
-        box.textContent = `Загрузка: ${g.versions[sel].fileSize || "размер неизвестен"} · Свободно: ${info.freeBytes == null ? "неизвестно" : fmtBytes(info.freeBytes)}. Для распаковки и установки может потребоваться дополнительное место.`;
-        if (size && info.freeBytes != null && info.freeBytes < size) box.textContent += " Недостаточно места для загрузки.";
-      } catch { box.textContent = "Не удалось проверить свободное место."; }
+        box.textContent = t("Загрузка: {0} · Свободно: {1}. Для распаковки и установки может потребоваться дополнительное место.",
+          [g.versions[sel].fileSize || t("размер неизвестен"), info.freeBytes == null ? t("неизвестно") : fmtBytes(info.freeBytes)]);
+        if (size && info.freeBytes != null && info.freeBytes < size) box.textContent += " " + t("Недостаточно места для загрузки.");
+      } catch { if (request === spaceRequest) box.textContent = "Не удалось проверить свободное место."; }
     };
     $$("input[name=ver]", dlg).forEach((r) => (r.onchange = () => { sel = +r.value; showSpace(); }));
     $("#dlg-dir", dlg).onchange = showSpace;
@@ -551,7 +584,10 @@ function openCatalogGame(g) {
       const d = await T.dialog.open({ directory: true, defaultPath: $("#dlg-prefix", dlg).value || state.settings?.gamesDir });
       if (d) $("#dlg-prefix", dlg).value = d;
     };
-    $("#dlg-download", dlg).onclick = async () => {
+    $("#dlg-download", dlg).onclick = async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      const downloadOnly = $("#dlg-only", dlg).checked;
       const entry = g.versions[sel];
       try {
         const dir = $("#dlg-dir", dlg).value.trim() || null;
@@ -561,23 +597,30 @@ function openCatalogGame(g) {
           const required = sizeBytes(entry.fileSize);
           if (required && info.freeBytes != null && info.freeBytes < required) throw new Error("Недостаточно свободного места для загрузки. Выберите другой диск.");
         }
-        await invoke("add_game", { entry, dir, prefixDir });
+        await invoke("add_game", { entry, dir, prefixDir, downloadOnly });
         if (linux && $("#dlg-remember", dlg).checked)
           await saveSettings({ gamesDir: dir || state.settings.gamesDir, prefixesDir: prefixDir });
         closeDialog();
         snack(`«${g.title}» добавлена — ищу раздачу`, "Загрузки", () => go("downloads"));
         await refreshLibrary();
-      } catch (e) { fail(e); }
+      } catch (e) { fail(e); } finally { button.disabled = false; }
     };
   });
 }
 
 // ───────────── Библиотека ─────────────
 
+function refreshUpdateBadge() {
+  $("#lib-badge").textContent = state.updates.size;
+  $("#lib-badge").classList.toggle("hidden", !state.updates.size);
+}
+
 async function refreshLibrary() {
   try {
     state.library = await invoke("library");
     state.running = new Set(await invoke("running_games"));
+    refreshUpdateBadge();
+    if (T && $("#save-error")) await showSaveError(false);
   } catch (e) { fail(e); }
   if (state.view === "library") renderLibrary();
   if (state.view === "downloads") renderDownloads();
@@ -662,16 +705,52 @@ function checksHTML(g, upd) {
   ).join("")}</div>`;
 }
 
+async function showSaveError(retry) {
+  const message = await invoke("library_save_error", { retry });
+  $("#save-error").classList.toggle("hidden", !message);
+  $("#save-error-text").textContent = message || "";
+}
+
+function libraryMatches(g) {
+  const haystack = [g.title, g.catalogTitle, g.release].join(" ").toLowerCase();
+  if (!state.libraryQuery.trim().toLowerCase().split(/\s+/).every(w => haystack.includes(w))) return false;
+  switch (state.libraryFilter) {
+    case "favorite": return !!g.favorite;
+    case "installed": return g.status === "installed";
+    case "updates": return state.updates.has(g.id) || !!g.updateFrom;
+    case "attention": return !!g.lastError || ["downloaded","needsExe"].includes(g.status)
+      || (g.status === "installed" && gameChecks(g)[2][0] === "no");
+    default: return true;
+  }
+}
+
+function transferDetail(g, d) {
+  if (g.lastError || d?.state === "error") return t("Ошибка");
+  if (g.paused || d?.state === "paused") return t("Пауза");
+  if (d?.state === "copying") return t("Копирование файлов…");
+  if (d?.state === "queued") return t("В очереди");
+  if (d?.state === "retry") return t("Повтор через {0}", [fmtTime(d.waitingSecs)]);
+  if (d?.state === "metadata") return t("Поиск пиров…");
+  if (!d?.totalBytes || d.state === "initializing") return t("Проверяю файлы…");
+  return t("{0}/с · осталось {1}", [fmtBytes(d.smooth || 0), fmtTime(d.etaSmooth)]);
+}
+
 function renderLibrary() {
   const list = $("#library-list");
   $("#steam-banner").classList.toggle("hidden", !state.system || state.system.steamRunning || !state.library.length);
+  const visible = state.library.filter(libraryMatches);
+  $("#lib-count").textContent = gameCount(visible.length);
   if (!state.library.length) {
     list.innerHTML = `<div class="empty">${icon("games")}<span class="title-l">Библиотека пуста</span>
       <span class="body-m">Найдите игру в каталоге и нажмите «Скачать»</span>
       <button class="btn tonal" data-empty-catalog>Открыть каталог</button></div>`;
     return;
   }
-  const games = [...state.library].sort((a, b) => (b.lastPlayed || b.addedAt) - (a.lastPlayed || a.addedAt));
+  if (!visible.length) {
+    list.innerHTML = `<div class="empty">`+icon("search")+`<span class="body-l">Ничего не найдено</span></div>`;
+    return;
+  }
+  const games = visible.sort((a, b) => (b.lastPlayed || b.addedAt) - (a.lastPlayed || a.addedAt));
   list.innerHTML = games.map((g) => {
     const running = state.running.has(g.id);
     let [label, cls] = STATUS[g.status] || [g.status, ""];
@@ -696,8 +775,9 @@ function renderLibrary() {
       <div class="info">
         <div class="title-l" title="${esc(g.title)}">${esc(g.title)}</div>
         <div class="body-s muted">${g.source === "onlinefix" ? "Online-Fix" : "FreeTP"} · ${g.updateFrom ? `${esc(g.updateFrom)} → ` : ""}${esc(g.release)}</div>
-        <span class="status ${cls}"><span class="dot"></span>${esc(label)}</span>
-        ${checksHTML(g, upd)}
+        ${g.status === "downloading"
+          ? `<span class="transfer-detail body-s muted">${esc(transferDetail(g,dl))}</span>`
+          : `<span class="status ${cls}"><span class="dot"></span>${esc(label)}</span>${checksHTML(g,upd)}`}
         ${upd?.kind === "game" && !running ? `<div class="update-banner">
           <span class="ico">${icon("download")}</span>
           <div class="grow"><div class="label-l">Доступно обновление</div>
@@ -709,7 +789,9 @@ function renderLibrary() {
         ${g.playtimeSecs ? `<div class="body-s muted">Наиграно: ${fmtTime(g.playtimeSecs)}</div>` : ""}
         <a class="body-s freetp-link" href="#" data-act="freetp">${icon("open")}${g.articleUrl ? "Страница игры на FreeTP" : "Найти на FreeTP"}</a>
       </div>
-      <div class="actions">${primary}<button class="icon-btn sl" data-act="menu">${icon("more")}</button></div>
+      <div class="actions">${primary}
+        <button class="icon-btn sl favorite" aria-label="${t(g.favorite ? "Убрать из избранного" : "В избранное")}" data-act="favorite" aria-pressed="${!!g.favorite}" title="${t(g.favorite ? "Убрать из избранного" : "В избранное")}">${g.favorite ? "★" : "☆"}</button>
+        <button class="icon-btn sl" data-act="menu" aria-label="${t("Меню игры")}">${icon("more")}</button></div>
     </div>`;
   }).join("");
   observeCovers(list);
@@ -838,7 +920,7 @@ async function checkUpdates(manual = false, autoApply = false) {
     for (const [id, u] of [...state.updates.entries()]) {
       if (u.kind !== "game" || !u.entry) continue;
       const g = state.library.find((x) => x.id === id);
-      if (!g || state.running.has(g.id) || g.status === "downloading" || g.updateFrom) continue;
+      if (!g || g.skippedUpdate === u.entry.magnet || state.running.has(g.id) || g.status === "downloading" || g.updateFrom) continue;
       try {
         await invoke("start_game_update", { id: g.id, entry: u.entry });
         state.updates.delete(g.id);
@@ -853,9 +935,7 @@ async function checkUpdates(manual = false, autoApply = false) {
     }
   }
 
-  const n = state.updates.size;
-  $("#lib-badge").textContent = n;
-  $("#lib-badge").classList.toggle("hidden", !n);
+  refreshUpdateBadge();
   if (state.view === "library") renderLibrary();
   state.checkingUpdates = false;
   if (state.manualUpdateQueued) {
@@ -873,8 +953,7 @@ async function updateGame(g) {
   const ok = await confirmDialog({
     icon: "download",
     title: `Обновить «${g.title}»?`,
-    text: `${esc(g.release)} → <b>${esc(u.entry.release)}</b> (${esc(u.entry.fileSize)}, ${fmtDate(u.entry.uploadDate)}).<br><br>
-      Новая раздача скачается в ту же папку: совпадающие файлы не качаются заново, сохранения и настройки в префиксе останутся.${portable ? "" : "<br><br>После загрузки нажмите «Установить»."}`,
+    text: `${esc(g.release)} → <b>${esc(u.entry.release)}</b> (${esc(u.entry.fileSize)}, ${fmtDate(u.entry.uploadDate)}).<br><br>${t("Новая версия займёт отдельную папку. Предыдущую можно вернуть через меню игры.")}${portable && !g.downloadOnly ? "" : "<br><br>После загрузки нажмите «Установить»."}`,
     ok: "Обновить",
   });
   if (!ok) return;
@@ -894,6 +973,7 @@ async function onLibraryAction(id, act, anchor) {
   if (!g) return;
   try {
     switch (act) {
+      case "favorite": await invoke("update_game", {id, patch:{favorite:!g.favorite}}); break;
       case "play": return await playGame(g);
       case "stop": await invoke("stop_game", { id }); break;
       case "install": return await installGame(g);
@@ -909,7 +989,6 @@ async function onLibraryAction(id, act, anchor) {
 }
 
 function gameMenu(g) {
-  const linux = state.system?.platform !== "windows";
   const items = [
     { icon: "tune", label: "Параметры запуска", run: () => gameSettings(g) },
     { icon: "exe", label: "Сменить exe", run: () => pickExe(g) },
@@ -923,6 +1002,9 @@ function gameMenu(g) {
   if (state.system?.platform === "linux")
     items.push({ icon: "folder", label: "Префикс (drive_c)", run: () => invoke("open_dir", { id: g.id, which: "prefix" }).catch(fail) });
   items.push({ icon: "open", label: g.articleUrl ? "Страница на FreeTP" : "Найти на FreeTP", run: () => invoke("open_url", { url: freetpUrl(g) }).catch(fail) });
+  if (g.previous && !state.running.has(g.id) && !["installing", "preparing"].includes(g.status))
+    items.push({icon:"refresh", label:g.updateFrom ? "Отменить обновление" : "Вернуть предыдущую версию", run: () => rollbackGame(g)});
+  items.push({icon:"download", label:"Копия сохранений", run: () => backupGame(g)});
   items.push("-", { icon: "delete", label: "Удалить", danger: true, run: () => removeGame(g) });
   return items;
 }
@@ -936,18 +1018,24 @@ function freetpUrl(g) {
 
 async function playGame(g) {
   if (g.spacewar) {
-    const sys = await invoke("system_status").catch(() => null);
+    const sys = await invoke("system_status");
     state.system = sys;
-    if (sys && !sys.steamRunning) {
+    if (!sys?.steamRunning) {
       const start = await confirmDialog({
         icon: "steam", title: "Steam не запущен",
         text: "Онлайн-фикс подключается к Steam через Spacewar (AppID 480). Без запущенного Steam мультиплеер работать не будет.",
         ok: "Запустить Steam", cancel: "Играть без Steam",
       });
+      if (start === null) return;
       if (start) {
-        await invoke("start_steam").catch(fail);
-        snack("Steam запускается — игра стартует через 10 секунд");
-        await new Promise((r) => setTimeout(r, 10000));
+        try { await invoke("start_steam"); } catch (e) { fail(e); return; }
+        snack("Steam запускается…");
+        for (let i = 0; i < 20; i++) {
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          state.system = await invoke("system_status").catch(() => null);
+          if (state.system?.steamRunning) break;
+        }
+        if (!state.system?.steamRunning) { fail(t("Steam не запущен")); return; }
       }
     }
   }
@@ -959,11 +1047,12 @@ async function playGame(g) {
 async function installGame(g) {
   const info = await invoke("dir_info", { path: g.dir });
   if (info.freeBytes != null) {
-    const proceed = await confirmDialog({ title: "Место для установки", text: `Свободно: ${esc(fmtBytes(info.freeBytes))}. Для распаковки и установки может понадобиться дополнительное место.`, ok: "Продолжить" });
+    const proceed = await confirmDialog({ title: "Место для установки", text: esc(t("Свободно: {0}. Для распаковки и установки может понадобиться дополнительное место.", [fmtBytes(info.freeBytes)])), ok: "Продолжить" });
     if (!proceed) return;
   }
   snack("Готовлю установку…");
   const kind = await invoke("install_game", { id: g.id });
+  if (kind === "cancelled") { snack("Файлы сохранены"); return refreshLibrary(); }
   if (kind === "installer") {
     snack("Установка запущена. Если откроется окно установщика — папка уже подставлена, просто жмите «Далее».");
   } else {
@@ -993,7 +1082,7 @@ async function pickExe(g) {
     </div>`, (dlg) => {
     const done = async (path) => {
       closeDialog();
-      snack(g.addons?.length && !g.addonsApplied ? "Сохраняю и ставлю фикс…" : "Сохраняю…");
+      snack(!g.downloadOnly && g.addons?.length && !g.addonsApplied ? "Сохраняю и ставлю фикс…" : "Сохраняю…");
       try { snack(await invoke("set_executable", { id: g.id, path })); } catch (e) { fail(e); }
       refreshLibrary();
     };
@@ -1012,7 +1101,7 @@ async function pickExe(g) {
 }
 
 // Такой же отбор, как Addon::is_fix в Rust: прямая ссылка, не мод-пак, не optional.
-const isFix = (a) => !a.optional && a.delivery !== "magnet" && /^https?:/.test(a.uris?.[0] || "") && !/mod pack/i.test(a.title || "");
+const isFix = (a) => (!a.kind || ["fix", "addon"].includes(a.kind)) && !a.optional && a.delivery !== "magnet" && /^https?:/.test(a.uris?.[0] || "") && !/mod pack/i.test(a.title || "");
 
 async function applyFix(g) {
   const fixes = (g.addons || []).map((a, i) => ({ ...a, i })).filter(isFix);
@@ -1027,7 +1116,7 @@ async function applyFix(g) {
   snack("Скачиваю фикс… Если откроется окно сайта — подождите ~30 секунд, кнопка нажмётся сама.");
   try {
     const n = await invoke("apply_addons", { id: g.id, index });
-    snack(`Фикс установлен (${n} файлов)`);
+    snack(n === 0 ? "Файлы сохранены" : `Фикс установлен (${n} файлов)`);
   } catch (e) {
     snack(String(e), g.articleUrl ? "Открыть страницу" : null, () => invoke("open_url", { url: g.articleUrl }));
   }
@@ -1068,24 +1157,75 @@ function chooseFix(g, fixes, extras) {
   });
 }
 
+async function rollbackGame(g) {
+  if (!g.previous) return;
+  const ok = await confirmDialog({
+    title: g.updateFrom ? "Отменить обновление" : "Вернуть предыдущую версию",
+    text: `<b>${esc(g.previous.release)}</b><br>${t("Обе папки останутся на диске. Общие сохранения и внешние установки не откатываются.")}`,
+    ok: "Вернуть версию",
+  });
+  if (!ok) return;
+  try {
+    await invoke("rollback_game", {id:g.id});
+    state.updates.delete(g.id);
+    state.versions?.current.delete(g.id);
+    await refreshLibrary();
+    await pollDownloads();
+  } catch (e) { fail(e); }
+}
+
+async function exportBackup(game, prefix) {
+  try {
+    const path = await invoke("export_backup", {id:game?.id || null, prefix});
+    if (path) snack(t("Копия сохранена — {0}", [path]));
+  } catch (e) { fail(e); }
+}
+
+function backupGame(g) {
+  const linux = state.system?.platform === "linux";
+  openDialog(`<h2 class="headline-s">Копия сохранений</h2>
+    <div class="body-m muted">Выберите папку сохранений, затем место для архива TAR вне папки игры.</div>
+    ${linux ? `<p class="backup-path body-s">${esc(g.prefixDir || g.dir + "/prefix")}</p>` : ""}
+    <div class="dlg-actions"><button class="btn text" data-close>Отмена</button>
+      <button id="backup-dir" class="btn tonal">Выбрать папку</button>
+      ${linux ? '<button id="backup-prefix" class="btn filled">Весь префикс</button>' : ""}
+    </div>`, dlg => {
+      $("#backup-dir", dlg).onclick = () => { closeDialog(); exportBackup(g, false); };
+      if (linux) $("#backup-prefix", dlg).onclick = () => { closeDialog(); exportBackup(g, true); };
+    });
+}
+
 async function removeGame(g) {
+  const linux = state.system?.platform === "linux";
   openDialog(`
     <span class="dlg-icon">${icon("delete")}</span>
     <h2 class="headline-s" style="text-align:center">Удалить «${esc(g.title)}»?</h2>
-    <label class="radio-item sl" style="margin:0 -24px"><input type="checkbox" id="rm-files" style="accent-color:var(--md-primary);width:18px;height:18px"/>
-      <div class="grow"><div class="body-l">Удалить файлы с диска</div><div class="body-s muted">${esc(g.dir)} — раздача, префикс и сохранения. Сохраните резервную копию перед удалением.</div></div></label>
-    <div class="dlg-actions"><button class="btn text" data-close>Отмена</button><button class="btn error" id="rm-ok">Удалить</button></div>`, (dlg) => {
+    <label class="download-only"><input type="checkbox" id="rm-files"/>Удалить файлы с диска</label>
+    <div class="backup-path body-s muted">${esc(g.dir)}</div>
+    ${linux ? `<label class="download-only"><input id="rm-keep" type="checkbox" checked disabled/>Сохранить префикс Proton</label>
+    <div class="backup-path body-s muted">${esc(g.prefixDir || g.dir + "/prefix")}</div>` : ""}
+    <div class="body-m">Сохранения внутри удаляемых папок будут потеряны.</div>
+    <div class="dlg-actions"><button class="btn text" id="rm-backup">Копия сохранений</button>
+      <button class="btn text" data-close>Отмена</button><button class="btn error" id="rm-ok">Удалить</button></div>`, dlg => {
+    if (linux) $("#rm-files", dlg).onchange = e => { $("#rm-keep", dlg).disabled = !e.target.checked; };
+    $("#rm-backup", dlg).onclick = () => backupGame(g);
     $("#rm-ok", dlg).onclick = async () => {
       const deleteFiles = $("#rm-files", dlg).checked;
+      const keepPrefix = linux && $("#rm-keep", dlg).checked;
       closeDialog();
-      try { await invoke("remove_game", { id: g.id, deleteFiles }); snack("Удалено"); } catch (e) { fail(e); }
+      try {
+        await invoke("remove_game", { id:g.id, deleteFiles, keepPrefix });
+        state.updates.delete(g.id);
+        snack("Удалено");
+      } catch (e) { fail(e); }
       refreshLibrary();
     };
   });
 }
 
 async function gameSettings(g) {
-  const protons = await invoke("list_protons").catch(() => []);
+  const linux = state.system?.platform === "linux";
+  const protons = linux ? await invoke("list_protons").catch(() => []) : [];
   openDialog(`
     <h2 class="headline-s">Параметры: ${esc(g.title)}</h2>
     <div class="scroll">
@@ -1095,29 +1235,29 @@ async function gameSettings(g) {
           <div class="body-s muted">SteamAppId=480 + DLL overrides Online-Fix</div></div>
         <label class="switch"><input type="checkbox" id="gs-spacewar" ${g.spacewar ? "checked" : ""}/><span></span></label>
       </div>
-      <div class="field"><label>Proton</label><select id="gs-proton" class="md-native">
+      ${linux ? `<div class="field"><label>Proton</label><select id="gs-proton" class="md-native">
         <option value="">Как в настройках</option>
         ${protons.map((p) => `<option ${g.proton === p.name ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
-      </select></div>
+      </select></div>` : ""}
       <div class="field"><label>Аргументы запуска</label><input id="gs-args" value="${esc(g.launchArgs)}" placeholder="-dx11 -windowed"/></div>
       <div class="field"><label>Переменные окружения</label><input id="gs-env" value="${esc(g.env)}" placeholder="DXVK_HUD=fps PROTON_USE_WINED3D=1"/></div>
-      <div class="field"><label>WINEDLLOVERRIDES</label><textarea id="gs-dll" placeholder="OnlineFix64=n;SteamOverlay64=n;winmm=n,b;dnet=n;steam_api64=n,b;winhttp=n,b">${esc(g.dllOverrides)}</textarea>
-        <span class="hint">Пусто — стандартный набор для Online-Fix</span></div>
+      ${linux ? `<div class="field"><label>WINEDLLOVERRIDES</label><textarea id="gs-dll" placeholder="OnlineFix64=n;SteamOverlay64=n;winmm=n,b;dnet=n;steam_api64=n,b;winhttp=n,b">${esc(g.dllOverrides)}</textarea>
+        <span class="hint">Пусто — стандартный набор для Online-Fix</span></div>` : ""}
       <dl class="kv body-s">
         <dt>exe</dt><dd style="word-break:break-all">${esc(g.exe || "—")}</dd>
         ${state.system?.platform === "windows" ? "" : `<dt>Префикс</dt><dd style="word-break:break-all">${esc(g.prefixDir || `${g.dir}/prefix`)}</dd>`}
       </dl>
     </div>
     <div class="dlg-actions"><button class="btn text" data-close>Отмена</button><button class="btn filled" id="gs-save">Сохранить</button></div>`, (dlg) => {
-    mdSelect($("#gs-proton", dlg));
+    if (linux) mdSelect($("#gs-proton", dlg));
     $("#gs-save", dlg).onclick = async () => {
       const patch = {
         title: $("#gs-title", dlg).value,
         spacewar: $("#gs-spacewar", dlg).checked,
-        proton: $("#gs-proton", dlg).value,
+        proton: $("#gs-proton", dlg)?.value,
         launchArgs: $("#gs-args", dlg).value,
         env: $("#gs-env", dlg).value,
-        dllOverrides: $("#gs-dll", dlg).value,
+        dllOverrides: $("#gs-dll", dlg)?.value,
       };
       try { await invoke("update_game", { id: g.id, patch }); closeDialog(); snack("Сохранено"); } catch (e) { fail(e); }
       refreshLibrary();
@@ -1148,6 +1288,9 @@ async function pollDownloads() {
         const row = $(`.lib-item[data-id="${CSS.escape(d.id)}"]`);
         if (!row) continue;
         const pct = d.totalBytes ? (d.progressBytes / d.totalBytes) * 100 : 0;
+        const detail = $(".transfer-detail", row);
+        const game = state.library.find(g => g.id === d.id);
+        if (detail && game) detail.textContent = transferDetail(game, d);
         const bar = $(".progress > i", row); if (bar) bar.style.width = `${pct}%`;
         const btn = $('[data-act="downloads"]', row); if (btn) btn.textContent = `${pct.toFixed(0)}%`;
       }
@@ -1205,10 +1348,11 @@ function renderDownloads() {
       if (r.id === "__app_update__") return;
       $('[data-dl="error"]', el).className = $('[data-dl="error"]', fresh).className;
       const btn = $('[data-dl]:not([data-dl="remove"]):not([data-dl="folder"]):not([data-dl="error"])', el), nbtn = $('[data-dl]:not([data-dl="remove"]):not([data-dl="folder"]):not([data-dl="error"])', fresh);
-      btn.title = nbtn.title;
+      btn.title = t(nbtn.title);
+      btn.disabled = nbtn.disabled;
       if (btn.dataset.dl !== nbtn.dataset.dl) {
         btn.dataset.dl = nbtn.dataset.dl;
-        btn.title = nbtn.title;
+        btn.title = t(nbtn.title);
         btn.innerHTML = nbtn.innerHTML;
       }
     });
@@ -1221,29 +1365,26 @@ function downloadRow(g) {
   {
     const d = state.downloads[g.id];
     const pct = d && d.totalBytes ? (d.progressBytes / d.totalBytes) * 100 : 0;
-    const paused = d?.state === "paused";
-    // Торрент так и не запустился: показываем причину, а не бесконечный запуск.
-    const failed = !d && !!g.lastError;
-    const init = !failed && (!d || d.state === "initializing" || d.state === "metadata" || !d.totalBytes);
-    const slow = d?.state === "metadata" && d.waitingSecs >= 60;
-    const line = failed ? `<span style="color:var(--md-error)">${esc(g.lastError)}</span>`
-      : !d ? "Запуск торрент-клиента…"
-      : d.state === "metadata" ? `Ищу пиров и получаю данные раздачи… ${fmtTime(d.waitingSecs)}${slow
-          ? ` · <span style="color:var(--md-tertiary)">похоже, у раздачи нет сидов. Подождите или выберите другую версию в каталоге</span>` : ""}`
-      : init ? "Проверяю файлы…"
-      : `${t("{0} из {1}", [fmtBytes(d.progressBytes), fmtBytes(d.totalBytes)])} · ${paused ? t("пауза") : t("{0}/с · осталось {1}", [fmtBytes(d.smooth), fmtTime(d.etaSmooth)])}`;
+    const paused = d?.state === "paused" || !!g.paused;
+    const failed = d?.state === "error" || (!d && !!g.lastError);
+    const meta = d?.state === "metadata";
+    const init = !failed && !paused && (!d || meta || d.state === "initializing" || !d.totalBytes);
+    const line = failed ? esc(t(g.lastError || d?.error || "Ошибка"))
+      : meta ? t("Поиск пиров…") + " " + fmtTime(d.waitingSecs)
+      : (d?.totalBytes ? t("{0} из {1}", [fmtBytes(d.progressBytes), fmtBytes(d.totalBytes)]) + " · " : "")
+        + esc(transferDetail(g, d));
     return { id: g.id, html: `<div class="list-item" data-id="${esc(g.id)}">
       <div class="lead">${icon("download")}</div>
       <div class="grow">
         <div class="title-m">${esc(g.title)}</div>
         <div class="progress ${init ? "indet" : paused ? "paused" : ""}"><i style="width:${pct}%"></i></div>
-        <div class="body-s muted">${line}${d?.error ? ` · <span style="color:var(--md-error)">${esc(d.error)}</span>` : ""}</div>
+        <div class="body-s muted">${line}${!failed && d?.error ? ` · <span style="color:var(--md-error)">${esc(d.error)}</span>` : ""}</div>
       </div>
-      <span class="label-l">${init || failed ? "" : pct.toFixed(1) + "%"}</span>
-      <button class="icon-btn sl" data-dl="${paused || failed ? "resume" : "pause"}" title="${failed ? "Повторить" : paused ? "Продолжить" : "Пауза"}">${icon(paused || failed ? "play" : "pause")}</button>
+      <span class="label-l">${init || failed || !d?.totalBytes ? "" : pct.toFixed(1) + "%"}</span>
+      <button class="icon-btn sl" data-dl="${paused || failed ? "resume" : "pause"}" title="${failed ? "Повторить" : paused ? "Продолжить" : "Пауза"}" ${meta || (!d && !failed && !paused) ? "disabled" : ""}>${icon(paused || failed ? "play" : "pause")}</button>
       <button class="icon-btn sl ${g.lastError || d?.error ? "" : "hidden"}" data-dl="error" title="Подробнее об ошибке">${icon("error")}</button>
       <button class="icon-btn sl" data-dl="folder" title="Открыть папку игры">${icon("folder")}</button>
-      <button class="icon-btn sl" data-dl="remove" title="Отменить">${icon("close")}</button>
+      <button class="icon-btn sl" data-dl="remove" title="${g.updateFrom && g.previous ? "Отменить обновление" : "Отменить"}">${icon("close")}</button>
     </div>` };
   }
 }
@@ -1258,6 +1399,7 @@ async function renderSettings() {
     $("#set-prefixes-dir").value = settings.prefixesDir || "";
     $("#set-limit").value = settings.downloadLimitMbps || 0;
     $("#set-auto-update").checked = !!settings.autoUpdate;
+    $("#set-parallel").value = settings.parallelDownloads || 2;
     const win = sys.platform === "windows";
     $("#proton-section").classList.toggle("hidden", win);
     $("#prefixes-row").classList.toggle("hidden", win);
@@ -1434,14 +1576,21 @@ listen("proton-progress", (e) => {
   $("i", bar).style.width = `${pct}%`;
 });
 
-async function saveSettings(patch) {
-  const s = { ...state.settings, ...patch };
-  try {
-    await invoke("save_settings", { settings: s });
-    const sourceChanged = patch.source && patch.source !== state.settings.source;
-    state.settings = s;
-    if (sourceChanged) loadCatalog(false);
-  } catch (e) { fail(e); }
+let settingsQueue = Promise.resolve();
+function saveSettings(patch) {
+  settingsQueue = settingsQueue.then(async () => {
+    try {
+      const settings = { ...state.settings, ...patch };
+      state.settings = await invoke("save_settings", { settings }) || settings;
+      if ("autoUpdate" in patch) syncAutoUpdateSchedule();
+      return true;
+    } catch (error) {
+      fail(error);
+      if (state.view === "settings") await renderSettings();
+      return false;
+    }
+  });
+  return settingsQueue;
 }
 
 // Список языков: названия на своём языке, выбранный — сверху как есть.
@@ -1482,6 +1631,18 @@ function bind() {
 
   let timer;
   $("#search").oninput = (e) => { clearTimeout(timer); timer = setTimeout(() => { state.query = e.target.value; applyFilter(); }, 150); };
+  $("#lib-search").oninput = e => { state.libraryQuery = e.target.value; renderLibrary(); };
+  $$("#lib-filters .chip").forEach(chip => chip.onclick = () => {
+    state.libraryFilter = chip.dataset.filter;
+    $$("#lib-filters .chip").forEach(b => {
+      b.classList.toggle("selected", b === chip);
+      b.setAttribute("aria-pressed", String(b === chip));
+    });
+    renderLibrary();
+    if (state.libraryFilter === "updates" && !state.versions && !state.checkingUpdates) checkUpdates();
+  });
+  $("#retry-save").onclick = () => showSaveError(true).catch(fail);
+  $("#export-library").onclick = () => exportBackup(null,false);
   $("#lib-check-updates").onclick = () => checkUpdates(true);
   $("#refresh-catalog").onclick = (e) => { e.preventDefault(); loadCatalog(true).then(() => { loadPopular(true); checkUpdates(); }); };
   $$("#catalog-tabs .tab").forEach((t) => (t.onclick = () => switchCatalog(t.dataset.catalog)));
@@ -1505,6 +1666,7 @@ function bind() {
     if (state.filter === "top" && !state.popular) snack("Загружаю рейтинг популярности…");
   }));
   $("#catalog-grid").onclick = (e) => {
+    if (e.target.closest("[data-retry]")) return loadCatalog(true);
     const card = e.target.closest(".card");
     if (card) openCatalogGame(state.filtered[+card.dataset.idx]);
   };
@@ -1539,7 +1701,7 @@ function bind() {
       if (b.dataset.dl === "resume") await invoke("resume_download", { id });
       if (b.dataset.dl === "remove") {
         const g = state.library.find((x) => x.id === id);
-        return g && removeGame(g);
+        return g && (g.updateFrom && g.previous ? rollbackGame(g) : removeGame(g));
       }
       await pollDownloads();
     } catch (err) { fail(err); }
@@ -1558,7 +1720,11 @@ function bind() {
     if (dir) { $("#set-prefixes-dir").value = dir; saveSettings({ prefixesDir: dir }); }
   };
   $("#set-limit").onchange = (e) => saveSettings({ downloadLimitMbps: Math.max(0, parseInt(e.target.value) || 0) });
-  $("#set-auto-update").onchange = async (e) => { await saveSettings({ autoUpdate: e.target.checked }); syncAutoUpdateSchedule(); };
+  $("#set-auto-update").onchange = e => saveSettings({ autoUpdate: e.target.checked });
+  $("#set-parallel").onchange = e => {
+    e.target.value = Math.min(6, Math.max(1, parseInt(e.target.value) || 1));
+    saveSettings({parallelDownloads: +e.target.value});
+  };
   $("#set-umu").onchange = (e) => saveSettings({ useUmu: e.target.checked });
   $("#set-overlay").onchange = (e) => saveSettings({ steamOverlay: e.target.checked });
   $("#open-pm").onclick = () => protonManager();
@@ -1589,6 +1755,7 @@ function bind() {
 async function init() {
   hydrateIcons();
   bind();
+  if (T) await invoke("ui_language", {lang:I18N.lang}).catch(fail);
   state.settings = await invoke("get_settings").catch(() => null);
   state.system = await invoke("system_status").catch(() => null);
   await refreshLibrary();
@@ -1623,7 +1790,12 @@ async function mockInvoke(cmd, args) {
         { title: "Lethal Company", release: "Lethal Company 72", magnet: "", infoHash: "e6", fileSize: "1.1 GB", uploadDate: "2026-10-10T10:00:00", installKind: 2, addons: [], source: "onlinefix" },
         { title: "ELDEN RING NIGHTREIGN", release: "ELDEN RING NIGHTREIGN 1.01.4", magnet: "", infoHash: "e7", fileSize: "21.9 GB", uploadDate: "2026-09-10T10:00:00", installKind: 2, addons: [], source: "onlinefix" }] };
       return { origin: "GitLab · BadKiko/freetp-hydra-link", newest: demo[0].uploadDate, entries: demo };
-    case "library": return lib;
+    case "library": return mockInvoke.games ??= lib;
+    case "update_game": {
+      const game = mockInvoke.games?.find(x => x.id === args.id);
+      if (game) Object.assign(game, args.patch);
+      return null;
+    }
     case "running_games": return [];
     case "downloads": return [{ id: "7dtd", state: "live", progressBytes: 6.2e9, totalBytes: 17.6e9, speedBps: 12.4e6, etaSecs: 920 }];
     case "get_settings": return { gamesDir: "~/Games/OnlineFix-Launcher", source: "arachnel", proton: null, useUmu: false, downloadLimitMbps: 0, protonLog: false, prefixesDir: null, autoUpdate: false };

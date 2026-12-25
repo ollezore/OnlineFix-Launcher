@@ -144,6 +144,7 @@ pub fn seven_zip() -> Option<PathBuf> {
 }
 
 /// WinRAR (умеет rar/zip/7z/iso) — только Windows.
+#[cfg(test)]
 pub fn winrar() -> Option<PathBuf> {
     if !IS_WINDOWS {
         return None;

@@ -597,3 +597,19 @@ dialog:has(.pm-chips) { max-width: 760px; }
 
 .error-detail { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; max-height: 40vh; overflow: auto; }
 .advanced-settings > summary { cursor: pointer; padding: 16px; }
+
+/* Library and transfer states */
+#view-library .search { max-width: 480px; height: 44px; flex: 1; min-width: 120px; }
+#view-library .search input { min-width: 0; }
+#lib-check-updates { flex-shrink: 0; }
+.lib-item .favorite { color: var(--md-on-surface-variant); font-size: 24px; }
+.lib-item .favorite[aria-pressed="true"] { color: var(--md-primary); }
+.lib-item .transfer-detail, #save-error-text, .backup-path { overflow-wrap: anywhere; }
+.download-only { display: flex; align-items: center; gap: 10px; font-weight: 500; }
+.download-only input { accent-color: var(--md-primary); width: 18px; height: 18px; }
+.dlg .dlg-actions { flex-wrap: wrap; }
+.icon-btn:disabled { opacity: .38; cursor: default; pointer-events: none; }
+@media (max-width: 1080px) {
+  .lib-item { grid-template-columns: 128px minmax(0,1fr) auto; gap: 12px; }
+  .lib-item .actions { gap: 2px; }
+}

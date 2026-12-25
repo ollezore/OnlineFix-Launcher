@@ -143,7 +143,7 @@ const Wizard = (() => {
       $("#wz-next", d).onclick = async () => {
         if (step === 2) {
           const v = $("#wz-dir", d).value.trim();
-          if (v && v !== state.settings?.gamesDir) await saveSettings({ gamesDir: v });
+          if (v && v !== state.settings?.gamesDir && !await saveSettings({ gamesDir: v })) return;
           dir = v;
         }
         if (last) { finish(); go("catalog"); return; }

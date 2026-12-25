@@ -83,6 +83,21 @@ pub struct Game {
     /// Идёт обновление: имя прошлой раздачи (для подписи «v1 → v2»).
     #[serde(default)]
     pub update_from: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub paused_bytes: Option<(u64, u64)>,
+    #[serde(default)]
+    pub skipped_update: Option<String>,
+    #[serde(default)]
+    pub download_only: bool,
+    // Изолированные файлы обновления. Ноль — исходная структура 0.4.2.
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Game>>,
     /// Только EXE новой раздачи, пока пользователь выбирает файл запуска.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub update_exes: Vec<PathBuf>,
@@ -103,6 +118,8 @@ pub struct Game {
 pub fn norm_title(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
+
+fn default_parallel() -> usize { 2 }
 
 fn yes() -> bool {
     true
@@ -145,24 +162,82 @@ impl Game {
             upload_date: e.upload_date.clone(),
             catalog_title: e.title.clone(),
             update_from: None,
+            favorite: false,
+            paused: false,
+            paused_bytes: None,
+            skipped_update: None,
+            download_only: false,
+            revision: 0,
+            previous: None,
             update_exes: Vec::new(),
             release_files: Vec::new(),
             prefix_dir: None,
             install_dir: None,
         }
     }
+    pub fn payload_dir(&self) -> PathBuf {
+        if self.revision == 0 { self.dir.clone() }
+        else { self.dir.join("versions").join(self.revision.to_string()) }
+    }
+    pub fn begin_update(&mut self, e: CatalogEntry) {
+        let mut old = self.clone();
+        old.previous = None;
+        self.previous = Some(Box::new(old));
+        self.revision = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis() as u64;
+        while self.revision == 0 || self.payload_dir().exists() { self.revision += 1; }
+        self.update_from = Some(std::mem::replace(&mut self.release, e.release));
+        self.magnet = e.magnet;
+        self.info_hash = e.info_hash;
+        self.file_size = e.file_size;
+        self.upload_date = e.upload_date;
+        if e.article_url.is_some() { self.article_url = e.article_url; }
+        self.install_kind = e.install_kind;
+        self.addons = e.addons;
+        self.addons_applied = false;
+        self.update_exes.clear();
+        self.release_files.clear();
+        self.install_dir = None;
+        self.install_started = None;
+        self.exe = None;
+        self.status = Status::Downloading;
+        self.paused = false;
+        self.paused_bytes = None;
+        self.skipped_update = None;
+        self.last_error = None;
+    }
+    pub fn rollback(&mut self) -> Result<(), String> {
+        let old = self.previous.as_deref().ok_or("Нет предыдущей версии")?;
+        if old.status == Status::Installed && !old.exe.as_deref().is_some_and(Path::is_file) {
+            return Err("Не найден файл предыдущей версии".into());
+        }
+        let mut restored = *self.previous.take().unwrap();
+        restored.skipped_update = Some(self.magnet.clone());
+        restored.favorite = self.favorite;
+        restored.title = self.title.clone();
+        restored.playtime_secs = self.playtime_secs;
+        restored.last_played = self.last_played;
+        restored.launch_args = self.launch_args.clone();
+        restored.env = self.env.clone();
+        restored.proton = self.proton.clone();
+        restored.spacewar = self.spacewar;
+        restored.dll_overrides = self.dll_overrides.clone();
+        restored.download_only = self.download_only;
+        *self = restored;
+        Ok(())
+    }
     pub fn download_dir(&self) -> PathBuf {
-        self.dir.join("download")
+        self.payload_dir().join("download")
     }
     pub fn extracted_dir(&self) -> PathBuf {
-        self.dir.join("extracted")
+        self.payload_dir().join("extracted")
     }
     pub fn compat_dir(&self) -> PathBuf {
         self.prefix_dir.clone().unwrap_or_else(|| self.dir.join("prefix"))
     }
     /// Папка, в которую лаунчер просит установщик поставить игру.
     pub fn target_install_dir(&self) -> PathBuf {
-        self.dir.join("game")
+        self.payload_dir().join("game")
     }
     pub fn drive_c(&self) -> PathBuf {
         self.compat_dir().join("pfx/drive_c")
@@ -198,6 +273,8 @@ pub struct Settings {
     /// Автоматически проверять обновления игр при старте и каждые 5 минут и скачивать их.
     #[serde(default)]
     pub auto_update: bool,
+    #[serde(default = "default_parallel")]
+    pub parallel_downloads: usize,
     /// Версия формата настроек — для однократных миграций.
     #[serde(default)]
     pub rev: u32,
@@ -232,6 +309,7 @@ impl Default for Settings {
             prefixes_dir: None,
             wayland: false,
             auto_update: false,
+            parallel_downloads: default_parallel(),
             rev: SETTINGS_REV,
         }
     }
@@ -292,9 +370,9 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
 }
 
 /// Сохраняет с резервной копией прошлой версии (`<file>.bak`).
-pub fn save_json_with_backup<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    if matches!(try_load_json::<serde_json::Value>(path), Ok(Some(_))) {
-        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+pub fn save_json_with_backup<T: Serialize + serde::de::DeserializeOwned>(path: &Path, value: &T) -> anyhow::Result<()> {
+    if let Ok(Some(previous)) = try_load_json::<T>(path) {
+        save_json(&path.with_extension("json.bak"), &previous)?;
     }
     save_json(path, value)
 }
@@ -312,6 +390,17 @@ mod tests {
         super::save_json_with_backup(&file, &vec![7]).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), b"[42]");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wrong_schema_cannot_replace_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("library.json");
+        let bak = file.with_extension("json.bak");
+        std::fs::write(&file, br#"[{"title":"Sample"}]"#).unwrap();
+        std::fs::write(&bak, b"[]").unwrap();
+        super::save_json_with_backup(&file, &Vec::<super::Game>::new()).unwrap();
+        assert!(super::try_load_json::<Vec<super::Game>>(&bak).unwrap().unwrap().is_empty());
     }
 
     #[test]

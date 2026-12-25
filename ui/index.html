@@ -70,8 +70,21 @@
     <!-- Библиотека -->
     <section class="view" id="view-library">
       <div class="topbar"><h1 class="headline-s">Библиотека</h1>
+        <label class="search"><span data-icon="search"></span><input id="lib-search" type="search" placeholder="Поиск в библиотеке" autocomplete="off"/></label>
         <button class="btn text has-icon" id="lib-check-updates" style="margin-left:auto"><span data-icon="refresh"></span>Проверить обновления</button></div>
+      <div class="chips" id="lib-filters">
+        <button class="chip selected sl" aria-pressed="true" data-filter="all"><span data-icon="check"></span>Все</button>
+        <button class="chip sl" aria-pressed="false" data-filter="favorite"><span data-icon="check"></span>Избранное</button>
+        <button class="chip sl" aria-pressed="false" data-filter="installed"><span data-icon="check"></span>Установлены</button>
+        <button class="chip sl" aria-pressed="false" data-filter="updates"><span data-icon="check"></span>Обновления</button>
+        <button class="chip sl" aria-pressed="false" data-filter="attention"><span data-icon="check"></span>Нужно действие</button>
+        <span id="lib-count" class="body-m count muted"></span>
+      </div>
       <div class="content">
+        <div id="save-error" class="banner hidden" role="alert">
+          <div class="grow"><strong>Библиотека не сохранена</strong><div id="save-error-text"></div></div>
+          <button class="btn tonal" id="retry-save">Повторить</button>
+        </div>
         <div class="banner hidden" id="steam-banner">
           <span data-icon="warning"></span>
           <div class="grow body-m">Steam не запущен — онлайн через Spacewar (480) работать не будет.</div>
@@ -124,6 +137,11 @@
                 </div>
               </div>
               <div class="row">
+                <div class="grow"><div class="body-l">Одновременные загрузки</div>
+                  <div class="body-m muted">От 1 до 6. Остальные ждут своей очереди.</div></div>
+                <div class="field" style="width:120px"><input id="set-parallel" type="number" min="1" max="6" /></div>
+              </div>
+              <div class="row">
                 <div class="grow"><div class="body-l">Ограничение скорости</div><div class="body-m muted">МБ/с, 0 — без лимита. Действует сразу</div></div>
                 <div class="field" style="width:120px"><input id="set-limit" type="number" min="0" /></div>
               </div>
@@ -134,6 +152,13 @@
             </div>
           </div>
 
+          <div class="section">
+            <h2 class="title-s">Резервные копии</h2>
+            <div class="list"><div class="row">
+              <div class="grow body-m">Список игр и параметры запуска без файлов игр. Сохранения можно скопировать в меню игры.</div>
+              <button class="btn tonal" id="export-library">Экспорт библиотеки</button>
+            </div></div>
+          </div>
           <details class="advanced-settings" id="proton-section">
             <summary class="title-s">Дополнительно: Proton и диагностика</summary>
           <div class="section">
